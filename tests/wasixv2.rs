@@ -4,9 +4,9 @@
 //! It needs the v2 LLVM fork and the libc2 sysroot, found the same way wasixcc
 //! finds them (`WASIXCC_LLVM_LOCATION` or `~/.wasixcc/llvm-wasixv2`,
 //! `WASIXCC_SYSROOT` or `~/.wasixcc/sysroot/sysroot-wasixv2`). Without them the
-//! test is skipped, unless `WASIXCC_TEST_WASIXV2_REQUIRED=1`. The side module tests
-//! also need `sysroot-wasixv2-ehpic` next to that sysroot, and are always skipped
-//! without it: no release has it yet.
+//! test is skipped, unless `WASIXCC_TEST_WASIXV2_REQUIRED=1`. The side module and
+//! asyncify tests also need `sysroot-wasixv2-ehpic` and `sysroot-wasixv2-asyncify`
+//! next to that sysroot, and are always skipped without: no release has them yet.
 
 // Spawns host processes, which a WASIX test module can't do.
 #![cfg(all(unix, not(target_family = "wasm")))]
@@ -278,22 +278,41 @@ int main(int argc, char **argv, char **envp) {
 "#;
 
 const PLUGIN: &str = r#"
+#include <setjmp.h>
 #include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" int private_helper(int n);
+#endif
+
+/* long double, 128-bit integers and setjmp, which the compiler lowers to calls of
+ * its helper functions, libc and a shared exception tag. */
+int private_helper(int n) {
+    static jmp_buf env;
+    volatile long double third = (long double)n / 3;
+    volatile __int128 product = (__int128)n * n;
+    if (setjmp(env) == 0)
+        longjmp(env, 1);
+    return third < 0 || (product * product) >> 64 != 0;
+}
 
 #ifdef __cplusplus
 #include <iostream>
 #include <stdexcept>
 
-extern "C" int greet(void) {
+extern "C" __attribute__((visibility("default"))) int greet(void) {
     try {
         throw std::runtime_error("hello from a wasixv2 C++ side module");
     } catch (const std::exception &error) {
         std::cout << error.what() << std::endl;
     }
-    return 0;
+    return private_helper(3);
 }
 #else
-int greet(void) { return puts("hello from a wasixv2 side module") < 0; }
+__attribute__((visibility("default"))) int greet(void) {
+    puts("hello from a wasixv2 side module");
+    return private_helper(3);
+}
 #endif
 "#;
 
@@ -317,8 +336,14 @@ fn link_plugin(compiler: &str, library: &str) -> Option<(Vec<String>, Vec<String
     std::fs::write(dir.join("main.c"), PLUGIN_HOST).unwrap();
     std::fs::write(dir.join("plugin.c"), PLUGIN).unwrap();
     for args in [
-        ["-pie", "main.c", "-o", "main.wasm"],
-        ["-shared", "plugin.c", "-o", "plugin.so"],
+        &["-pie", "main.c", "-o", "main.wasm"][..],
+        &[
+            "-shared",
+            "-fvisibility=hidden",
+            "plugin.c",
+            "-o",
+            "plugin.so",
+        ],
     ] {
         let mut command = tool(dir, compiler);
         command.env("WASIXCC_SYSROOT", &sysroot);
@@ -328,7 +353,9 @@ fn link_plugin(compiler: &str, library: &str) -> Option<(Vec<String>, Vec<String
 
     let main = exports(&std::fs::read(dir.join("main.wasm")).unwrap());
     let plugin = std::fs::read(dir.join("plugin.so")).unwrap();
-    assert!(exports(&plugin).iter().any(|name| name == "greet"));
+    let plugin_exports = exports(&plugin);
+    assert!(plugin_exports.iter().any(|name| name == "greet"));
+    assert!(!plugin_exports.iter().any(|name| name == "private_helper"));
     // The side module has no libc, so it makes no syscalls of its own. What it
     // imports from env, the host provides or the main program has to.
     let host = [
@@ -342,9 +369,13 @@ fn link_plugin(compiler: &str, library: &str) -> Option<(Vec<String>, Vec<String
         "__c_longjmp",
     ];
     let mut symbols = Vec::new();
-    for (module, name) in imports(&plugin) {
+    let imports = imports(&plugin);
+    // Shared with the main program, or the side module could not catch it.
+    assert!(imports.iter().any(|(_, name)| name == "__c_longjmp"));
+    for (module, name) in imports {
         assert_ne!(module, "wasix_v2", "the side module imports {name}");
         if !host.contains(&name.as_str()) && name != "greet" {
+            assert!(main.contains(&name), "main has no {name}");
             symbols.push(name);
         }
     }
@@ -368,16 +399,62 @@ fn compile_and_link_side_module_for_wasixv2() {
 
 #[test]
 fn compile_and_link_cxx_side_module_for_wasixv2() {
-    let Some((main, symbols)) = link_plugin("wasix++", "libc++.a") else {
+    // The main program uses no C++ library, but has it for the side module.
+    let Some((_, symbols)) = link_plugin("wasix++", "libc++.a") else {
         return;
     };
     assert!(
         symbols.iter().any(|name| name == "__cxa_throw"),
         "{symbols:?}"
     );
-    // The main program uses no C++ library, but has it for the side module.
-    for name in &symbols {
-        assert!(main.contains(name), "main has no {name}");
+}
+
+/// LTO compiles in the linker, and `-r` runs another linker command: both have to
+/// give the same kind of program as an ordinary build.
+#[test]
+fn lto_and_relocatable_links_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let asyncify = sysroot_location().with_file_name("sysroot-wasixv2-asyncify");
+    let mut configurations = vec![(sysroot_location(), "WASM_EXCEPTIONS=yes")];
+    if asyncify.exists() {
+        configurations.push((asyncify, "WASM_EXCEPTIONS=no"));
+    } else {
+        eprintln!("skipping asyncify: {} does not exist", asyncify.display());
+    }
+
+    for (sysroot, exceptions) in configurations {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path();
+        std::fs::write(dir.join("hello.c"), PROGRAM).unwrap();
+        for args in [
+            &["-O2", "-flto", "hello.c", "-o", "lto.wasm"][..],
+            &["-c", "hello.c", "-o", "hello.o"],
+            &["-r", "hello.o", "-o", "merged.o"],
+            &["merged.o", "-o", "merged.wasm"],
+            &["-r", "-nostdlib", "hello.c", "-o", "compiled.o"],
+            &["compiled.o", "-o", "compiled.wasm"],
+            &["-flto", "-c", "hello.c", "-o", "bitcode.o"],
+            &["-Wl,-r", "bitcode.o", "-o", "native.o"],
+            &["native.o", "-o", "native.wasm"],
+        ] {
+            let mut command = wasixcc(dir);
+            command.env("WASIXCC_SYSROOT", &sysroot);
+            command.args(["-sTARGET=wasm32-wasixv2", &format!("-s{exceptions}")]);
+            command.args(args);
+            run(command);
+        }
+        for wasm in ["lto.wasm", "merged.wasm", "compiled.wasm", "native.wasm"] {
+            let bytes = std::fs::read(dir.join(wasm)).unwrap();
+            assert!(exports(&bytes).iter().any(|name| name == "_start"));
+            for (module, name) in imports(&bytes) {
+                assert!(
+                    (module == "env" && name == "memory") || module == "wasix_v2",
+                    "{wasm} has an unexpected import {module}.{name}"
+                );
+            }
+        }
     }
 }
 

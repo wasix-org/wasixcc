@@ -159,7 +159,7 @@ static WASM_LD_FLAGS_TO_DISCARD: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     .into()
 });
 
-fn is_relocatable_flag(flag: &str) -> bool {
+pub(super) fn is_relocatable_flag(flag: &str) -> bool {
     matches!(flag, "-r" | "--relocatable")
 }
 
@@ -202,7 +202,6 @@ fn update_build_settings_from_compiler_flag(
         Flag::Simple("-c" | "-S" | "-E") => {
             user_settings.module_kind = Some(ModuleKind::ObjectFile);
         }
-        Flag::Simple(flag) if is_relocatable_flag(flag) => build_settings.relocatable = true,
         Flag::Simple("-shared") if user_settings.module_kind.is_none() => {
             user_settings.module_kind = Some(ModuleKind::SharedLibrary);
         }
@@ -318,6 +317,11 @@ fn process_compiler_flags<'a>(
         match compiler_flag {
             Flag::Simple("-nodefaultlibs") => {
                 raw_link_tokens.push("-nodefaultlibs".to_owned());
+            }
+            // For the linker only: clang warns about an unused -r when it compiles.
+            Flag::Simple(flag) if is_relocatable_flag(flag) => {
+                build_settings.relocatable = true;
+                raw_link_tokens.push(flag.to_owned());
             }
             Flag::Simple("-nostartfiles") => {
                 raw_link_tokens.push("-nostartfiles".to_owned());

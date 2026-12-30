@@ -1,6 +1,6 @@
 use crate::{
     args::{LlvmLocation, Target, UserSettings},
-    compiler::flags::{prepare_compiler_args, prepare_linker_args},
+    compiler::flags::{is_relocatable_flag, prepare_compiler_args, prepare_linker_args},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -65,6 +65,19 @@ const V2_SYSROOT_LIB_DIR: &str = "lib/wasm32-wasixv2";
 // compiler-rt in clang's resource directory, which the LLVM release leaves
 // empty, so wasixcc links this archive itself.
 const V2_BUILTINS_LIB: &str = "libclang_rt.builtins.a";
+
+// How the v2 linker generates code for LTO objects in the configurations with
+// exception handling. The driver passes these for a link, except for the
+// exception model, without which nothing is caught.
+const V2_LTO_EXCEPTION_MODEL: &[&str] = &["-mllvm", "--exception-model=wasm"];
+const V2_LTO_EH_FLAGS: &[&str] = &[
+    "-mllvm",
+    "-wasm-enable-eh",
+    "-mllvm",
+    "-wasm-enable-sjlj",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModuleKind {
@@ -165,6 +178,12 @@ impl PreparedArgs {
             .any(|token| matches!(token, LinkToken::Input(_)))
     }
 
+    fn is_relocatable_link(&self) -> bool {
+        self.link_args
+            .iter()
+            .any(|token| matches!(token, LinkToken::Flag(flag) if is_relocatable_flag(flag)))
+    }
+
     #[cfg(test)]
     fn linker_flags(&self) -> Vec<String> {
         self.link_args
@@ -219,7 +238,8 @@ pub(crate) fn run(args: Vec<String>, mut user_settings: UserSettings, run_cxx: b
     tracing::debug!("Build settings: {build_settings:?}");
     tracing::debug!("Compiler/linker args: {args:?}");
 
-    let relocatable = build_settings.relocatable;
+    // The v2 driver cannot link relocatably, see link_relocatable_v2.
+    let relocatable = build_settings.relocatable && !user_settings.target.is_v2();
 
     if relocatable || (args.compiler_inputs.is_empty() && !args.has_linker_inputs()) {
         // If there are no inputs, just pass everything through to clang.
@@ -264,7 +284,7 @@ pub(crate) fn run(args: Vec<String>, mut user_settings: UserSettings, run_cxx: b
         // A C++ link needs libc++. Check before compiling, so the error is
         // not a missing C++ header. Compile-only invocations (-c, -E) are
         // left to clang: they may not need the C++ library at all.
-        if run_cxx && user_settings.module_kind().is_binary() {
+        if run_cxx && user_settings.module_kind().is_binary() && !build_settings.relocatable {
             ensure_v2_libcxx(&user_settings.ensure_sysroot_location()?)?;
         }
     }
@@ -283,7 +303,9 @@ pub(crate) fn run(args: Vec<String>, mut user_settings: UserSettings, run_cxx: b
         compile_inputs(&mut state)?;
     }
 
-    if state.user_settings.module_kind().is_binary() {
+    if state.build_settings.relocatable && state.user_settings.module_kind().is_binary() {
+        link_relocatable_v2(&state)?;
+    } else if state.user_settings.module_kind().is_binary() {
         link_inputs(&state)?;
 
         // Run wasm-opt if:
@@ -341,7 +363,7 @@ pub(crate) fn link_only(args: Vec<String>, mut user_settings: UserSettings) -> R
         debug_level: DebugLevel::G0,
         use_wasm_opt: user_settings.run_wasm_opt.unwrap_or(true),
         openmp: false,
-        relocatable: false,
+        relocatable: user_settings.target.is_v2() && args.is_relocatable_link(),
     };
 
     if user_settings.target.is_v2() {
@@ -357,6 +379,10 @@ pub(crate) fn link_only(args: Vec<String>, mut user_settings: UserSettings) -> R
         // Not used for linking
         temp_dir: PathBuf::from("."),
     };
+
+    if state.build_settings.relocatable {
+        return link_relocatable_v2(&state);
+    }
 
     link_inputs(&state)?;
 
@@ -497,15 +523,7 @@ fn build_compile_args(state: &State, sysroot_path: &Path) -> Vec<OsString> {
 fn build_compile_args_v2(state: &State, sysroot_path: &Path) -> Vec<OsString> {
     let mut command_args = v2_driver_args(sysroot_path);
     command_args.push(OsString::from("-c"));
-    command_args.extend(state.args.compiler_args.iter().map(OsString::from));
-
-    if !state.user_settings.wasm_exceptions.is_enabled() {
-        for flag in V2_ASYNCIFY_COMPILE_FLAGS {
-            command_args.push(OsString::from(flag));
-        }
-        return command_args;
-    }
-
+    // Before the user's flags, as for v1, so that -fvisibility=hidden wins.
     if state.user_settings.pic {
         command_args.extend(
             [
@@ -515,6 +533,14 @@ fn build_compile_args_v2(state: &State, sysroot_path: &Path) -> Vec<OsString> {
             ]
             .map(OsString::from),
         );
+    }
+    command_args.extend(state.args.compiler_args.iter().map(OsString::from));
+
+    if !state.user_settings.wasm_exceptions.is_enabled() {
+        for flag in V2_ASYNCIFY_COMPILE_FLAGS {
+            command_args.push(OsString::from(flag));
+        }
+        return command_args;
     }
 
     // -fno-exceptions turns the driver's whole EH default off, wasm SjLj
@@ -733,7 +759,7 @@ fn link_inputs(state: &State) -> Result<()> {
 
 // v2 links through the clang driver, which knows the wasm32-wasixv2 link
 // contract (crt1, shared imported memory, exports, stack size, EH options for
-// LTO). wasixcc only adds the default libraries, see build_link_args_v2.
+// LTO, but not all of them). wasixcc only adds the default libraries, see build_link_args_v2.
 fn link_inputs_v2(state: &State) -> Result<()> {
     let driver_path = state.user_settings.llvm_location.get_tool_path("clang");
     let linker_path = state.user_settings.llvm_location.get_tool_path("wasm-ld");
@@ -745,6 +771,40 @@ fn link_inputs_v2(state: &State) -> Result<()> {
     command.args(args);
 
     run_command(command)
+}
+
+// A relocatable link (`-r`) merges objects into one object, without crt, libraries
+// or wasm-opt. The driver passes --shared-memory for every v2 link, which wasm-ld
+// refuses together with -r, so this runs wasm-ld itself.
+fn link_relocatable_v2(state: &State) -> Result<()> {
+    let mut command = Command::new(state.user_settings.llvm_location.get_tool_path("wasm-ld"));
+    command.args(build_relocatable_link_args_v2(state)?);
+    run_command(command)
+}
+
+fn build_relocatable_link_args_v2(state: &State) -> Result<Vec<OsString>> {
+    let mut args = ["-m", "wasm32", "-r"].map(OsString::from).to_vec();
+    if state.user_settings.wasm_exceptions.is_enabled() {
+        args.extend(
+            [V2_LTO_EH_FLAGS, V2_LTO_EXCEPTION_MODEL]
+                .concat()
+                .into_iter()
+                .map(OsString::from),
+        );
+    }
+    for token in &state.args.link_args {
+        match token {
+            LinkToken::Flag(flag)
+                if is_relocatable_flag(flag)
+                    || flag == "-nodefaultlibs"
+                    || flag == "-nostartfiles" => {}
+            LinkToken::Flag(flag) => args.push(OsString::from(flag)),
+            LinkToken::Input(input) => args.push(input.clone().into_os_string()),
+        }
+    }
+    args.push(OsString::from("-o"));
+    args.push(output_path(state)?.into_os_string());
+    Ok(args)
 }
 
 // Assemble the clang driver arguments for a v2 link (everything after the tool
@@ -765,6 +825,16 @@ fn build_link_args_v2(
     let mut fuse_ld = OsString::from("-fuse-ld=");
     fuse_ld.push(linker_path);
     args.push(fuse_ld);
+
+    // LTO generates code in the linker, for which the driver takes the options
+    // from its own exception handling flags.
+    if state.user_settings.wasm_exceptions.is_enabled() {
+        for flag in V2_LTO_EXCEPTION_MODEL {
+            args.extend([OsString::from("-Xlinker"), OsString::from(flag)]);
+        }
+    } else {
+        args.extend(V2_ASYNCIFY_COMPILE_FLAGS.iter().map(OsString::from));
+    }
 
     // The driver would link compiler-rt from clang's resource directory,
     // where the LLVM release has none. Take over the default libraries
@@ -850,8 +920,6 @@ fn build_link_args_v2(
     }
 
     if !no_default_libs && !matches!(kind, ModuleKind::SharedLibrary) {
-        let lib_dir = sysroot_path.join(V2_SYSROOT_LIB_DIR);
-
         // The same order the driver uses: C++ runtime, -lpthread -lc, builtins.
         if state.cxx || state.user_settings.include_cpp_symbols {
             ensure_v2_libcxx(sysroot_path)?;
@@ -876,8 +944,12 @@ fn build_link_args_v2(
         if matches!(kind, ModuleKind::DynamicMain) {
             args.extend(["-Xlinker", "--no-whole-archive"].map(OsString::from));
         }
+    }
 
-        let builtins = lib_dir.join(V2_BUILTINS_LIB);
+    // The compiler's helper functions (for long double, __int128, ...) are not
+    // part of what a main program exports, so side modules link them as well.
+    if !no_default_libs {
+        let builtins = sysroot_path.join(V2_SYSROOT_LIB_DIR).join(V2_BUILTINS_LIB);
         if !builtins.exists() {
             bail!(
                 "The wasm32-wasixv2 sysroot at {} has no compiler-rt builtins \
@@ -2302,6 +2374,10 @@ mod tests {
                 "--no-default-config",
                 &sysroot_arg,
                 "-fuse-ld=/llvm/bin/wasm-ld",
+                "-Xlinker",
+                "-mllvm",
+                "-Xlinker",
+                "--exception-model=wasm",
                 "-nodefaultlibs",
                 "-Xlinker",
                 "-z",
@@ -2477,7 +2553,7 @@ mod tests {
         assert_eq!(flags[runtime + 1], "-lc++abi");
         assert_eq!(flags[runtime + 3], "--no-whole-archive");
         let side = compiler_args_state_v2(&["-shared", "plugin.o"], false);
-        let flags = rendered_link_args_v2(&side, Path::new("/empty")).unwrap();
+        let flags = rendered_link_args_v2(&side, root.path()).unwrap();
         for flag in [
             "-nostartfiles",
             "-shared",
@@ -2489,8 +2565,16 @@ mod tests {
         assert!(
             !flags
                 .iter()
-                .any(|f| f == "-lc" || f == "--table-base=3" || f.ends_with(V2_BUILTINS_LIB))
+                .any(|f| f == "-lc" || f == "--table-base=3" || f == "-lc++")
         );
+        // The main program does not export the compiler's helper functions.
+        assert!(
+            flags.iter().any(|f| f.ends_with(V2_BUILTINS_LIB)),
+            "{flags:?}"
+        );
+        let bare = compiler_args_state_v2(&["-shared", "-nodefaultlibs", "plugin.o"], false);
+        let flags = rendered_link_args_v2(&bare, Path::new("/empty")).unwrap();
+        assert!(!flags.iter().any(|f| f.ends_with(V2_BUILTINS_LIB)));
         let compile = build_compile_args_v2(&side, Path::new("/p"));
         assert!(compile.iter().any(|f| f == "-fPIC"));
         assert!(compile.iter().any(|f| f == "-ftls-model=global-dynamic"));
@@ -2504,6 +2588,55 @@ mod tests {
         settings.wasm_exceptions = WasmExceptionStyle::Off;
         assert!(check_v2_supported(&settings, &main.build_settings).is_err());
         assert!(settings.sysroot_location().is_err());
+    }
+
+    #[test]
+    fn test_v2_user_visibility_wins_in_pic_builds() {
+        let state = compiler_args_state_v2(&["-shared", "-fvisibility=hidden", "in.c"], false);
+        let args = rendered_compile_args(&state);
+        let default = args.iter().position(|a| a == "-fvisibility=default");
+        let hidden = args.iter().position(|a| a == "-fvisibility=hidden");
+        assert!(default < hidden, "{args:?}");
+    }
+
+    #[test]
+    fn test_v2_relocatable_link_args() {
+        for flag in ["-r", "-Wl,-r", "-Wl,--relocatable"] {
+            let args = [flag, "-nostdlib", "-Wl,--whole-archive", "a.o", "b.a"];
+            let mut state = compiler_args_state_v2(&args, false);
+            assert!(state.build_settings.relocatable);
+            assert!(!state.args.compiler_args.iter().any(|a| a == "-r"));
+            state.args.output = Some(PathBuf::from("c.o"));
+
+            let rendered = |state: &State| -> Vec<String> {
+                build_relocatable_link_args_v2(state)
+                    .unwrap()
+                    .into_iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect()
+            };
+            let args = rendered(&state);
+            assert_eq!(args[..3], ["-m", "wasm32", "-r"]);
+            assert!(args.iter().any(|a| a == "--exception-model=wasm"));
+            assert!(
+                args.ends_with(&["--whole-archive", "a.o", "b.a", "-o", "c.o"].map(str::to_owned))
+            );
+
+            state.user_settings.wasm_exceptions = WasmExceptionStyle::Off;
+            assert_eq!(
+                rendered(&state),
+                [
+                    "-m",
+                    "wasm32",
+                    "-r",
+                    "--whole-archive",
+                    "a.o",
+                    "b.a",
+                    "-o",
+                    "c.o"
+                ]
+            );
+        }
     }
 
     #[test]
@@ -2553,6 +2686,14 @@ mod tests {
             !args.iter().any(|a| a.contains("wasm-enable-sjlj")),
             "{args:?}"
         );
+
+        // LTO compiles in the linker, which has to know the same.
+        let sysroot = fake_v2_sysroot(false);
+        let link = rendered_link_args_v2(&state, sysroot.path()).unwrap();
+        for flag in V2_ASYNCIFY_COMPILE_FLAGS {
+            assert!(link.iter().any(|a| a == flag), "{flag}: {link:?}");
+        }
+        assert!(!link.iter().any(|a| a.contains("exception-model")));
     }
 
     #[test]
