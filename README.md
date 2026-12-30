@@ -220,10 +220,12 @@ kind to dynamic-main by passing `-sMODULE_KIND=dynamic-main`.
 ## WASIX v2 (preview)
 
 `wasixcc` can also build for WASIX v2 (`wasm32-wasixv2`), which pairs the
-[libc2](https://github.com/wasix-org/libc2) sysroot (musl, exposing the Linux
-syscall ABI) with the 22.x line of the
+libc2 sysroot (musl, exposing the Linux syscall ABI) with the 22.x line of the
 [WASIX LLVM fork](https://github.com/wasix-org/llvm-project). v1 stays the
 default and is unaffected.
+
+**v2 cannot be used outside the WASIX project yet**: neither toolchain release
+is published, and the libc2 repository is not public.
 
 Select v2 with the `TARGET` setting, or by passing `--target=wasm32-wasixv2`
 to the compiler (other `--target` values are still ignored):
@@ -242,8 +244,14 @@ wasixcc hello.c -o hello.wasm
 v2 downloads are pinned to the releases this version of `wasixcc` was tested
 with, rather than `latest`. Until those releases are published, point
 `wasixcc` at local builds with `-sLLVM_LOCATION=<llvm install dir>` and
-`-sSYSROOT=<dir>/sysroot-wasixv2` (built with libc2's
-`make wasixv2-sysroot`).
+`-sSYSROOT_PREFIX=<dir>`, the directory that contains `sysroot-wasixv2` and the
+sysroots of the other configurations below (built with libc2's
+`wasixv2/build-sysroot.sh -o <dir>`). `SYSROOT` names one sysroot for all
+configurations instead.
+
+`wasixcc` refuses a sysroot of another ABI version or build configuration, going
+by the `import_module` and `config` in its `share/wasixv2/build-info.json`.
+Programs would link with it, but not load or not work.
 
 `PURE=yes` turns `wasixcc`, `wasix++` and `wasixld` into plain
 `clang`, `clang++` and `wasm-ld` from the LLVM that `TARGET` and
@@ -288,7 +296,8 @@ yet; build it with libc2's `wasixv2/build-sysroot.sh --config ehpic`.
 A dynamic main program contains the whole libc, and a side module has none of its
 own: it binds, by name, to what the main program exports. These are the symbols
 with default visibility (`--export-dynamic`), so libc's public functions but not
-its private ones.
+its private ones. The compiler's helper functions, for `long double` or `__int128`,
+are private too, so each side module links those that it uses.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads

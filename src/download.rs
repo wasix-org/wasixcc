@@ -16,11 +16,13 @@ const BINARYEN_REPO: &str = "WebAssembly/binaryen";
 //
 // The LLVM fork's first 22.x release (22.1.801, tag `22.1.801`). Not published
 // yet; until it is, point -sLLVM_LOCATION at a local build of
-// wasix-org/llvm-project.
+// wasix-org/llvm-project. It has to define `__linux__` (3dfdb050966c, on the
+// branch wasixv2-linux-macro): libc++ in the sysroot is built with it, and its
+// types have another layout without. Pin a later release if this one does not.
 const WASIXV2_LLVM_TAG: &str = "22.1.801";
 // The libc2 sysroot release. Placeholder for the first release, which is not
-// published yet; until then point -sSYSROOT at a local
-// `wasix2/build-sysroot.sh` build.
+// published yet; until then point -sSYSROOT_PREFIX at local
+// `wasixv2/build-sysroot.sh` builds.
 const WASIXV2_SYSROOT_TAG: &str = "v2026-10-15.1";
 const WASIXV2_SYSROOT_REPO: &str = "wasix-org/libc2";
 const WASIXV2_SYSROOT_ASSET: &str = "sysroot-wasixv2.tar.gz";
@@ -254,37 +256,34 @@ fn download_sysroot_v2(tag_spec: TagSpec, user_settings: &UserSettings) -> anyho
     let release = fetch_release(&client, WASIXV2_SYSROOT_REPO, &tag_spec).with_context(|| {
         format!(
             "Could not find the wasm32-wasixv2 sysroot release '{tag_spec}'. If it is not \
-            published yet, build a sysroot with libc2's wasix2/build-sysroot.sh and point \
-            -sSYSROOT at it."
+            published yet, build a sysroot with libc2's wasixv2/build-sysroot.sh and point \
+            -sSYSROOT_PREFIX at the directory that contains it."
         )
     })?;
 
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == WASIXV2_SYSROOT_ASSET)
-        .with_context(|| format!("Could not find asset '{WASIXV2_SYSROOT_ASSET}' in release"))?;
-
+    let (asset, checksums) = sysroot_assets_v2(&release)?;
+    let checksums = String::from_utf8(download_bytes(checksums, &client)?)
+        .context("Checksum file is not valid UTF-8")?;
     let archive = download_bytes(asset, &client)?;
-
-    match release
-        .assets
-        .iter()
-        .find(|a| a.name == WASIXV2_SYSROOT_CHECKSUMS)
-    {
-        Some(checksums) => {
-            let checksums = String::from_utf8(download_bytes(checksums, &client)?)
-                .context("Checksum file is not valid UTF-8")?;
-            verify_sha256(&archive, &asset.name, &checksums)?;
-        }
-        None => eprintln!(
-            "Warning: release has no {WASIXV2_SYSROOT_CHECKSUMS}, not verifying '{}'",
-            asset.name
-        ),
-    }
+    verify_sha256(&archive, &asset.name, &checksums)?;
 
     unpack_sysroot_v2(&archive, &user_settings.sysroot_prefix)
         .with_context(|| format!("Failed to unpack sysroot asset '{}'", asset.name))
+}
+
+// The v2 sysroot and its checksums. A release without either is incomplete.
+fn sysroot_assets_v2(release: &GithubReleaseData) -> anyhow::Result<(&GithubAsset, &GithubAsset)> {
+    let find = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|asset| asset.name == name)
+            .with_context(|| format!("Could not find asset '{name}' in release"))
+    };
+    Ok((
+        find(WASIXV2_SYSROOT_ASSET)?,
+        find(WASIXV2_SYSROOT_CHECKSUMS)?,
+    ))
 }
 
 // Check `data` against the entry for `file_name` in a `sha256sum` output.
@@ -662,6 +661,27 @@ mod tests {
                 TagSpec::Tag(tag.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn test_sysroot_assets_v2_needs_checksums() {
+        let release = |names: &[&str]| GithubReleaseData {
+            assets: names
+                .iter()
+                .map(|name| GithubAsset {
+                    browser_download_url: String::new(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        };
+        let complete = release(&[WASIXV2_SYSROOT_CHECKSUMS, WASIXV2_SYSROOT_ASSET]);
+        let (sysroot, checksums) = sysroot_assets_v2(&complete).unwrap();
+        assert_eq!(sysroot.name, WASIXV2_SYSROOT_ASSET);
+        assert_eq!(checksums.name, WASIXV2_SYSROOT_CHECKSUMS);
+
+        let unchecked = release(&[WASIXV2_SYSROOT_ASSET]);
+        let error = sysroot_assets_v2(&unchecked).err().unwrap();
+        assert!(error.to_string().contains("sha256sums.txt"), "{error}");
     }
 
     #[test]

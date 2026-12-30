@@ -1,7 +1,8 @@
 # CMake toolchain file for WASIX v2 (wasm32-wasixv2)
 cmake_minimum_required(VERSION 3.5.0)
 
-# WASIX v2 does not define __linux__ (yet), so don't present it as Linux.
+# Programs see __linux__, but CMake's Linux platform files add linker options for ELF,
+# so don't present it as Linux.
 set(CMAKE_SYSTEM_NAME WASI)
 set(CMAKE_SYSTEM_VERSION 1)
 set(CMAKE_SYSTEM_PROCESSOR wasm32)

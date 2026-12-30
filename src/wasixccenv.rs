@@ -369,7 +369,7 @@ The following configuration options are available:
                                  setjmp/longjmp to work. For
                                  wasm32-wasixv2, only code that reaches
                                  the imports that unwind (clone,
-                                 stack_save, checkpoint) is instrumented
+                                 clone3, stack_save) is instrumented
   WASM_OPT_PRESERVE_UNOPTIMIZED=<BOOL>
                            Whether to preserve a copy of the unoptimized
                            artifact before running wasm-opt. If the wasm-opt
