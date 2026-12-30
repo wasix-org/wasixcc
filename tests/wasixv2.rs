@@ -138,7 +138,7 @@ fn compile_and_link_c_for_wasixv2() {
         );
         for (module, name) in &imports {
             assert!(
-                (module == "env" && name == "memory") || module == "wasixv2",
+                (module == "env" && name == "memory") || module == "wasix_v2",
                 "{wasm} has an unexpected import {module}.{name}"
             );
         }
@@ -214,7 +214,7 @@ fn compile_and_link_cxx_for_wasixv2() {
         let bytes = std::fs::read(dir.join(wasm)).unwrap();
         for (module, name) in imports(&bytes) {
             assert!(
-                (module == "env" && name == "memory") || module == "wasixv2",
+                (module == "env" && name == "memory") || module == "wasix_v2",
                 "{wasm} has an unexpected import {module}.{name}"
             );
         }

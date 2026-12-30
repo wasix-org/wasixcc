@@ -50,10 +50,12 @@ static WASM_OPT_ENABLED_FEATURES_V2: &[&str] = &[
 // after the user's flags so they cannot turn them back on.
 const V2_ASYNCIFY_COMPILE_FLAGS: &[&str] = &["-fno-exceptions", "-mno-exception-handling"];
 
-// The v2 imports that unwind the stack in the asyncify configuration; asyncify
-// instruments only the code that can reach them.
+// The v2 imports that unwind and rewind the stack in the asyncify
+// configuration, all that the ABI allows to; asyncify instruments only the code
+// that can reach them. `stack_restore` is not one: it never returns, and the
+// host drops the stack that called it instead of unwinding it.
 const V2_ASYNCIFY_IMPORTS: &str =
-    "asyncify-imports@wasixv2.clone,wasixv2.clone3,wasixv2.stack_save,wasixv2.checkpoint";
+    "asyncify-imports@wasix_v2.clone,wasix_v2.clone3,wasix_v2.stack_save";
 
 // Where the v2 sysroot keeps crt and libraries. The driver searches only this
 // multiarch directory, not plain lib/.
@@ -811,7 +813,7 @@ fn build_link_args_v2(
     // driver's 1 MiB. It follows the driver's default and precedes the user's
     // link tokens, so a user `-z stack-size=` still wins.
     // Function table indices 1 and 2 must stay empty: they are SIG_IGN and
-    // SIG_HOLD, and the wasixv2 ABI (signal-callback-register) passes signal
+    // SIG_HOLD, and the wasix_v2 ABI (signal-callback-register) passes signal
     // handlers as table indices. wasm-ld's default table base of 1 would put
     // the first address-taken function at SIG_IGN. Index 0 stays null, as
     // always. PIC modules receive their table base from the host loader.
@@ -2588,7 +2590,10 @@ mod tests {
         let args = args_of(&state).unwrap();
         assert_eq!(args[0], "--asyncify");
         assert_eq!(args[1], format!("--pass-arg={V2_ASYNCIFY_IMPORTS}"));
-        assert!(args[1].contains("wasixv2.clone") && args[1].contains("wasixv2.stack_save"));
+        assert_eq!(
+            args[1],
+            "--pass-arg=asyncify-imports@wasix_v2.clone,wasix_v2.clone3,wasix_v2.stack_save"
+        );
         state.build_settings.opt_level = OptLevel::O2;
         assert_eq!(args_of(&state).unwrap()[2], "-O2");
 

@@ -254,7 +254,7 @@ sysroot, extra flags or wasm-opt. libc2 builds itself this way, as
 the programs built against it use the same toolchain.
 
 The resulting module imports its memory as `env.memory` and everything else
-from the `wasixv2` module. Exception handling (exnref) and `setjmp`/`longjmp`
+from the `wasix_v2` module. Exception handling (exnref) and `setjmp`/`longjmp`
 are enabled by default, including with `-fno-exceptions`.
 
 `WASM_EXCEPTIONS=no` selects v2's asyncify configuration instead, which
@@ -262,8 +262,8 @@ programs that call `fork` need: wasm exception handling is off
 (`-fno-exceptions -mno-exception-handling`), the sysroot is
 `<SYSROOT_PREFIX>/sysroot-wasixv2-asyncify` (libc2's
 `make wasixv2-sysroot-asyncify`), and `wasm-opt --asyncify` instruments the
-code that can reach the imports that unwind the stack (`clone`,
-`stack_save`, `checkpoint`). `setjmp`/`longjmp` then go through asyncify as
+code that can reach the imports that unwind the stack (`clone`, `clone3`,
+`stack_save`). `setjmp`/`longjmp` then go through asyncify as
 well. `download-sysroot` does not fetch that sysroot yet.
 
 Programs get an 8 MiB stack, as with v1; override it with
