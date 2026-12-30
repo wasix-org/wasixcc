@@ -422,14 +422,31 @@ __attribute__((weak)) int weak_state;
 __attribute__((weak)) int weak_helper(void) { return weak_state; }
 /* A name that libc has too. */
 int getopt(int argc, char *const argv[], const char *options) { return 0; }
+/* A name that libc has as well, but only as a fallback. */
+int main(int argc, char **argv) { return argc; }
 
 int greet(void) {
     int (*volatile pointer)(void) = public_helper;
     char *copy = strdup("copy");
     state += pointer() + weak_helper() + getopt(0, NULL, "");
     free(copy);
-    return state != 1;
+    return state != 1 || main(0, NULL);
 }
+"#;
+
+const OWN_ALLOCATOR: &str = r#"
+#include <stddef.h>
+
+#ifndef ATTRIBUTE
+#define ATTRIBUTE
+#endif
+
+static char heap[4096];
+static size_t used;
+ATTRIBUTE void *malloc(size_t size) { return heap + (used += size); }
+ATTRIBUTE void free(void *pointer) {}
+void *side_malloc(size_t size) { return malloc(size); }
+void side_free(void *pointer) { free(pointer); }
 "#;
 
 /// The sysroot has an empty library of this name.
@@ -482,7 +499,8 @@ fn side_module_symbols_for_wasixv2() {
         ("wasixcc", "-pie -rdynamic main.c -o main-all.wasm"),
         (
             "wasixcc",
-            "-shared side.c -lc -l:libc.a -Wl,--library=c -lstdc++ -lm -o side.so",
+            "-shared side.c -lc -l:libc.a -Wl,--library=c -lstdc++ -lm -Wl,-soname,x.so \
+            -Wl,-u,public_helper -o side.so",
         ),
         ("wasixcc", "-sLINK_SYMBOLIC=yes -shared side.c -o own.so"),
         (
@@ -549,6 +567,7 @@ fn side_module_symbols_for_wasixv2() {
             ("__c_longjmp", true),
             ("_Znwm", cxx),
             ("main_only", all),
+            ("__main_argc_argv", all),
         ] {
             assert_eq!(
                 exports.iter().any(|n| n == name),
@@ -557,6 +576,59 @@ fn side_module_symbols_for_wasixv2() {
             );
         }
     }
+}
+
+/// A side module that would allocate memory with its own malloc after inlining, and a
+/// linked side module that uses something hidden, fail to link.
+#[test]
+fn refused_side_modules_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
+    if !sysroot.exists() {
+        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("malloc.c"), OWN_ALLOCATOR).unwrap();
+    std::fs::write(
+        dir.join("private.c"),
+        "void *__libc_malloc(unsigned long);\nvoid *use(void) { return __libc_malloc(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    let error = |args: &str| -> Option<String> {
+        let mut command = tool(dir, "wasixcc");
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
+        let output = command.output().unwrap();
+        (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    for options in ["-O0", "-O2", "-O2 -flto"] {
+        let refused = error(&format!("-shared {options} malloc.c -o malloc.so")).unwrap();
+        assert!(
+            refused.contains("malloc.so defines malloc, free itself"),
+            "{refused}"
+        );
+        assert!(!dir.join("malloc.so").exists());
+        for private in [
+            "-DATTRIBUTE=static",
+            "-DATTRIBUTE=__attribute__((visibility(\"hidden\")))",
+        ] {
+            let args = format!("-shared {options} {private} malloc.c -o malloc.so");
+            assert_eq!(error(&args), None);
+        }
+    }
+
+    assert_eq!(error("-shared private.c -o private.so"), None);
+    let refused = error("-pie main.c private.so -o main.wasm").unwrap();
+    assert!(
+        refused.contains("non-exported symbol '__libc_malloc'"),
+        "{refused}"
+    );
 }
 
 /// LTO compiles in the linker, and `-r` runs another linker command: both have to

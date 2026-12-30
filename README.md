@@ -304,7 +304,8 @@ A main program exports, for side modules to bind to by name:
 
 - libc's public symbols, and with `wasix++` those of libc++, libc++abi and libunwind;
 - the type information of its C++ classes;
-- what the side modules on its link command line need;
+- what the side modules on its link command line need. Linking fails if that is hidden, for
+  example a private function of libc;
 - **with `-rdynamic`** (or `-Wl,--export-dynamic`), all of its symbols that have default
   visibility.
 
@@ -321,8 +322,16 @@ example of OpenSSL. This is the default of v1 too. Two kinds of symbols are shar
   main program's definition is used if it exports one, then that of modules loaded with
   `RTLD_GLOBAL`, then the module's own. A C++ class that the main program and a side
   module define is therefore one type, and exceptions of it are caught by type.
-- The names of libc and the C++ runtime. A side module that has a `malloc` and `free` of
-  its own uses the main program's, as on Linux.
+- The names of libc and the C++ runtime, for which the main program's definition is used.
+
+**A side module must not contain a copy of libc in any form, nor define functions of libc
+or the C++ runtime itself, such as `malloc` or `operator new`.** Calls go to the main
+program's, except where the compiler has inlined the module's own: with `-O2` within a
+file, and with `-flto` within the whole module. As on Linux with Clang, memory of one
+allocator then reaches the other, and the program crashes. `wasixcc` therefore refuses to
+link a side module that defines `malloc`, `free`, `calloc`, `realloc`, `aligned_alloc`,
+`memalign` or `posix_memalign`. Give the allocator other names. If no other module and no
+function of libc sees its memory, it can also be static or hidden.
 
 Differences from Linux:
 
@@ -336,9 +345,10 @@ These are the linker options `-Bsymbolic-non-weak` and `--export-dynamic-symbol-
 the latter with the names in the sysroot's archives. `LINK_SYMBOLIC=yes` links side
 modules with `-Bsymbolic` instead, so that weak variables and type information are their
 own as well, and `LINK_SYMBOLIC=no` with neither, so that other modules' symbols come
-first, except for direct calls. `-fvisibility=hidden` keeps all symbols of a side module
-to itself except for those that are marked. A class that is hidden or linked with
-`-Bsymbolic` is not the same type as the main program's.
+first, except for direct calls. `-Wl,-Bsymbolic-functions` only has an effect with
+`LINK_SYMBOLIC=no`, as functions are bound otherwise. `-fvisibility=hidden` keeps all
+symbols of a side module to itself except for those that are marked. A class that is
+hidden or linked with `-Bsymbolic` is not the same type as the main program's.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads

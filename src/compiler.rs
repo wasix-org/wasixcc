@@ -77,6 +77,38 @@ const CXX_RUNTIME_LIBS: &[&str] = &["c++", "c++abi", "unwind", "stdc++", "supc++
 // process has one copy, the main program's.
 const V2_RUNTIME_ARCHIVES: &[&str] = &["libc.a", "libc++.a", "libc++abi.a", "libunwind.a"];
 
+// What these archives define although it is not theirs to share: every module has its
+// own. A main program does not export these names, and a side module that defines one
+// uses it.
+const V2_MODULE_SYMBOLS: &[&str] = &[
+    // libc has fallbacks for the forms of main, and for the hooks before and after it.
+    "__main_argc_argv",
+    "__main_void",
+    "__wasm_main_argc",
+    "__wasm_main_argv",
+    "_init",
+    "_fini",
+    // A helper function of the compiler, of which libc++ has a copy.
+    "__muloti4",
+    // Internal functions of libunwind that are not hidden.
+    "logAPIs",
+    "logDWARF",
+    "logUnwinding",
+];
+
+// The functions of libc that a side module may not define itself. The module would use
+// the main program's, but the compiler inlines calls within a file, and with LTO within
+// the module. Memory from one allocator then reaches the other.
+const V2_ALLOCATOR_SYMBOLS: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "aligned_alloc",
+    "memalign",
+    "posix_memalign",
+];
+
 // How the v2 linker generates code for LTO objects in the configurations with
 // exception handling. The driver passes these for a link, except for the
 // exception model, without which nothing is caught.
@@ -865,7 +897,85 @@ fn link_inputs_v2(state: &State) -> Result<()> {
     let mut command = Command::new(driver_path);
     command.args(args);
 
-    run_command(command)
+    run_command(command)?;
+
+    if matches!(state.user_settings.module_kind(), ModuleKind::SharedLibrary) {
+        let output = output_path(state)?;
+        check_allocator_v2(&output).inspect_err(|_| {
+            let _ = std::fs::remove_file(&output);
+        })?;
+    }
+    Ok(())
+}
+
+// Refuse a side module with an allocator of its own under libc's names. The names are
+// on the list of runtime symbols, so the linker exports them unless they are hidden.
+fn check_allocator_v2(path: &Path) -> Result<()> {
+    let module =
+        std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let exports = module_exports(&module)
+        .with_context(|| format!("{} is not a WebAssembly module", path.display()))?;
+    let own: Vec<&str> = V2_ALLOCATOR_SYMBOLS
+        .iter()
+        .copied()
+        .filter(|name| exports.contains(name))
+        .collect();
+    if !own.is_empty() {
+        bail!(
+            "The side module {} defines {} itself, but has to use the main program's: memory \
+            that one of them allocates and the other frees crashes. Remove or rename the \
+            module's own. If no other module or libc function ever sees its memory, it can \
+            also be static or hidden",
+            path.display(),
+            own.join(", ")
+        );
+    }
+    Ok(())
+}
+
+// The names that a WebAssembly module exports, or None if it is malformed.
+fn module_exports(module: &[u8]) -> Option<Vec<&str>> {
+    const EXPORT_SECTION: u8 = 7;
+
+    fn number(bytes: &mut &[u8]) -> Option<usize> {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let (byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                return value.try_into().ok();
+            }
+            if shift > 28 {
+                return None;
+            }
+        }
+    }
+    fn block<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let size = number(bytes)?;
+        let (block, rest) = bytes.split_at_checked(size)?;
+        *bytes = rest;
+        Some(block)
+    }
+
+    let mut sections = module.strip_prefix(b"\0asm\x01\0\0\0")?;
+    while let Some((id, rest)) = sections.split_first() {
+        sections = rest;
+        let mut section = block(&mut sections)?;
+        if *id == EXPORT_SECTION {
+            return (0..number(&mut section)?)
+                .map(|_| {
+                    let name = block(&mut section)?;
+                    // The kind is one byte, the index a number.
+                    section = section.get(1..)?;
+                    number(&mut section)?;
+                    std::str::from_utf8(name).ok()
+                })
+                .collect();
+        }
+    }
+    Some(Vec::new())
 }
 
 // Write a --export-dynamic-symbol-list of the names that libc and the C++ runtime
@@ -885,7 +995,7 @@ fn v2_runtime_symbol_list(sysroot_path: &Path) -> Result<tempfile::NamedTempFile
         };
         let symbols = archive_symbols(&archive)
             .with_context(|| format!("{} has no symbol index", path.display()))?;
-        for symbol in symbols {
+        for symbol in symbols.filter(|symbol| !V2_MODULE_SYMBOLS.contains(symbol)) {
             list.push_str(symbol);
             list.push_str(";\n");
         }
@@ -1122,8 +1232,9 @@ fn build_link_args_v2(
                 .is_some_and(|dir| sysroot_lib_dir.canonicalize().is_ok_and(|lib| lib == dir))
     };
 
-    // The user's link tokens, in order. Flags go to wasm-ld verbatim through
-    // -Xlinker, which (unlike -Wl,) never splits a flag at commas.
+    // The user's link tokens, in order. They go to wasm-ld verbatim through
+    // -Xlinker, which (unlike -Wl,) never splits a flag at commas. So do inputs: one
+    // can be the value of a flag before it that wasixcc does not know (-soname x.so).
     let mut rest = link_args.as_slice();
     while let Some((token, following)) = rest.split_first() {
         rest = following;
@@ -1161,12 +1272,24 @@ fn build_link_args_v2(
                 }
             }
             LinkToken::Flag(flag) if flag.starts_with("-L") => args.push(OsString::from(flag)),
+            // Common in distributions' default flags, for libraries whose variables other
+            // modules may replace. The default above already binds functions, and coming
+            // later, these would undo it for variables.
+            LinkToken::Flag(flag)
+                if state.user_settings.link_symbolic != Some(false)
+                    && matches!(
+                        flag.as_str(),
+                        "-Bsymbolic-functions" | "-Bsymbolic-non-weak-functions"
+                    ) => {}
             LinkToken::Flag(flag) => {
                 args.push(OsString::from("-Xlinker"));
                 args.push(OsString::from(flag));
             }
             LinkToken::Input(input) if provided_file(input) => {}
-            LinkToken::Input(input) => args.push(input.clone().into_os_string()),
+            LinkToken::Input(input) => {
+                args.push(OsString::from("-Xlinker"));
+                args.push(input.clone().into_os_string());
+            }
         }
     }
 
@@ -2643,9 +2766,11 @@ mod tests {
                 "stack-size=8388608",
                 "-Xlinker",
                 "--table-base=3",
+                "-Xlinker",
                 "main.o",
                 "-Xlinker",
                 "--whole-archive",
+                "-Xlinker",
                 "libfoo.a",
                 "-Xlinker",
                 "--no-whole-archive",
@@ -2687,9 +2812,10 @@ mod tests {
 
         let wa = args.iter().position(|a| a == "--whole-archive").unwrap();
         assert_eq!(
-            &args[wa..wa + 4],
+            &args[wa..wa + 5],
             [
                 "--whole-archive",
+                "-Xlinker",
                 "libfoo.a",
                 "-Xlinker",
                 "--no-whole-archive"
@@ -2705,6 +2831,41 @@ mod tests {
         assert!(wa < obj && obj < libc, "{args:?}");
         assert_eq!(args[args.len() - 2], "-o");
         assert_eq!(args[args.len() - 1], "a.out");
+    }
+
+    // wasixcc knows some of the linker's options that take a value. The value of another
+    // one looks like an input, and has to stay with its option all the same.
+    #[test]
+    fn test_v2_linker_options_with_separate_values() {
+        let sysroot = fake_v2_sysroot(false);
+        for words in [
+            ["-soname", "libx.so"],
+            ["-h", "libx.so"],
+            ["-u", "name"],
+            ["-e", "start"],
+            ["-Map", "out.map"],
+            ["--defsym", "a=b"],
+            ["--dynamic-list", "x.list"],
+            ["--export-dynamic-symbol", "name"],
+            ["--export-dynamic-symbol-list", "x.list"],
+            ["--soname", "libx.so"],
+            ["--undefined", "name"],
+        ] {
+            let joined = format!("-Wl,{},{}", words[0], words[1]);
+            for user in [
+                &["-shared", &joined, "in.o"][..],
+                &[
+                    "-shared", "-Xlinker", words[0], "-Xlinker", words[1], "in.o",
+                ],
+            ] {
+                let args =
+                    rendered_link_args_v2(&compiler_args_state_v2(user, false), sysroot.path())
+                        .unwrap();
+                let expected = ["-Xlinker", words[0], "-Xlinker", words[1]];
+                assert!(args.windows(4).any(|a| a == expected), "{user:?}: {args:?}");
+                assert_eq!(args.iter().filter(|a| *a == words[1]).count(), 1);
+            }
+        }
     }
 
     #[test]
@@ -2892,7 +3053,9 @@ mod tests {
         };
         let sysroot = fake_v2_sysroot(false);
         let lib_dir = sysroot.path().join(V2_SYSROOT_LIB_DIR);
-        fs::write(lib_dir.join("libc.a"), archive(&["free", "malloc"])).unwrap();
+        // Every module has its own main, _init and compiler helpers.
+        let libc = ["__main_argc_argv", "_init", "free", "__muloti4", "malloc"];
+        fs::write(lib_dir.join("libc.a"), archive(&libc)).unwrap();
         fs::write(lib_dir.join("libc++.a"), archive(&["_ZdlPv"])).unwrap();
         fs::write(lib_dir.join("libother.a"), archive(&["other"])).unwrap();
         let list = v2_runtime_symbol_list(sysroot.path()).unwrap();
@@ -2913,6 +3076,25 @@ mod tests {
     }
 
     #[test]
+    fn test_v2_module_exports() {
+        // Type and export sections; the exports are the functions f and free.
+        let module = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x07\x0c\x02\x01f\0\0\x04free\0\x01";
+        assert_eq!(module_exports(module).unwrap(), ["f", "free"]);
+        assert_eq!(module_exports(&module[..14]).unwrap(), [""; 0]);
+        for end in [0, 7, 13, 15, 20, module.len() - 1] {
+            assert_eq!(module_exports(&module[..end]), None, "{end}");
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("side.so");
+        fs::write(&path, module).unwrap();
+        let error = check_allocator_v2(&path).unwrap_err().to_string();
+        assert!(error.contains("side.so defines free itself"), "{error}");
+        fs::write(&path, &module[..14]).unwrap();
+        check_allocator_v2(&path).unwrap();
+    }
+
+    #[test]
     fn test_link_symbolic() {
         let symbolic = |args: Vec<String>| -> Vec<String> {
             args.into_iter()
@@ -2929,6 +3111,18 @@ mod tests {
             state.user_settings.link_symbolic = setting;
             let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
             assert_eq!(symbolic(args), expected);
+        }
+        // -Bsymbolic-functions binds less than the default.
+        let user = ["-shared", "-Wl,-Bsymbolic-functions", "in.o"];
+        let mut state = compiler_args_state_v2(&user, false);
+        for (setting, expected) in [
+            (None, "-Bsymbolic-non-weak"),
+            (Some(false), "-Bsymbolic-functions"),
+            (Some(true), "-Bsymbolic"),
+        ] {
+            state.user_settings.link_symbolic = setting;
+            let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
+            assert_eq!(symbolic(args), [expected]);
         }
         // v1 keeps its default.
         let mut state = compiler_args_state(&["-shared", "in.o"], false);
