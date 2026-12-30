@@ -458,6 +458,23 @@ fn lto_and_relocatable_links_for_wasixv2() {
     }
 }
 
+#[test]
+fn sysroot_of_another_configuration_is_refused() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("hello.c"), PROGRAM).unwrap();
+    let mut command = wasixcc(dir);
+    command.env("WASIXCC_SYSROOT", sysroot_location());
+    command.args(["-sTARGET=wasm32-wasixv2", "-sWASM_EXCEPTIONS=no", "hello.c"]);
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("build configuration `eh`"), "{stderr}");
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {

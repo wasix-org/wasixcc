@@ -66,6 +66,10 @@ const V2_SYSROOT_LIB_DIR: &str = "lib/wasm32-wasixv2";
 // empty, so wasixcc links this archive itself.
 const V2_BUILTINS_LIB: &str = "libclang_rt.builtins.a";
 
+// The module that v2 programs import the syscalls from. The sysroot decides it,
+// so it has to be the one V2_ASYNCIFY_IMPORTS names.
+const V2_IMPORT_MODULE: &str = "wasix_v2";
+
 // How the v2 linker generates code for LTO objects in the configurations with
 // exception handling. The driver passes these for a link, except for the
 // exception model, without which nothing is caught.
@@ -281,6 +285,11 @@ pub(crate) fn run(args: Vec<String>, mut user_settings: UserSettings, run_cxx: b
     if user_settings.target.is_v2() {
         check_v2_supported(&user_settings, &build_settings)?;
         ensure_v2_llvm(&user_settings)?;
+        // Merging objects needs nothing of the sysroot.
+        let merges_objects = build_settings.relocatable && args.compiler_inputs.is_empty();
+        if !merges_objects {
+            check_v2_sysroot(&user_settings)?;
+        }
         // A C++ link needs libc++. Check before compiling, so the error is
         // not a missing C++ header. Compile-only invocations (-c, -E) are
         // left to clang: they may not need the C++ library at all.
@@ -368,6 +377,9 @@ pub(crate) fn link_only(args: Vec<String>, mut user_settings: UserSettings) -> R
 
     if user_settings.target.is_v2() {
         check_v2_supported(&user_settings, &build_settings)?;
+        if !build_settings.relocatable {
+            check_v2_sysroot(&user_settings)?;
+        }
     }
 
     let state = State {
@@ -648,6 +660,59 @@ fn ensure_v2_libcxx(sysroot_path: &Path) -> Result<()> {
             which C++ programs need: it predates libc2's C++ runtimes, or was built with \
             --no-cxx. Rebuild it with libc2's `make wasixv2-sysroot`.",
             sysroot_path.display()
+        );
+    }
+    Ok(())
+}
+
+// Refuse a v2 sysroot of another ABI or build configuration. Programs would
+// link with it, and then not load or not work.
+fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
+    const BUILD_INFO: &str = "share/wasixv2/build-info.json";
+
+    let sysroot = user_settings.ensure_sysroot_location()?;
+    let shown = sysroot.display();
+    let rebuild = "Install or build a current one";
+
+    let info = match std::fs::read(sysroot.join(BUILD_INFO)) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{shown} is not a wasm32-wasixv2 sysroot: it has no {BUILD_INFO}. {rebuild}.")
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not read {BUILD_INFO} in {shown}"));
+        }
+    };
+    let info: serde_json::Value = serde_json::from_slice(&info)
+        .with_context(|| format!("Could not parse {BUILD_INFO} in {shown}"))?;
+
+    match info["import_module"].as_str() {
+        Some(V2_IMPORT_MODULE) => {}
+        Some(module) => bail!(
+            "The wasm32-wasixv2 sysroot at {shown} is for another version of the WASIX v2 ABI: \
+            its syscalls are imports of `{module}`, not of `{V2_IMPORT_MODULE}`. {rebuild}."
+        ),
+        None => bail!(
+            "The wasm32-wasixv2 sysroot at {shown} is too old for this wasixcc: its {BUILD_INFO} \
+            does not name the import module of the syscalls (`import_module`). {rebuild}."
+        ),
+    }
+
+    let config = info["config"].as_str().unwrap_or("unknown");
+    // The two configurations with exception handling have the same headers, and
+    // position-independent libraries also work in a static program.
+    let eh = matches!(config, "eh" | "ehpic");
+    let compiles_only = !user_settings.module_kind().is_binary();
+    let (needed, fits) = match (user_settings.wasm_exceptions, user_settings.pic) {
+        (WasmExceptionStyle::Off, _) => ("asyncify", config == "asyncify"),
+        (_, true) => ("ehpic", config == "ehpic" || (compiles_only && eh)),
+        (_, false) => ("eh", eh),
+    };
+    if !fits {
+        bail!(
+            "The wasm32-wasixv2 sysroot at {shown} has the build configuration `{config}`, but \
+            WASM_EXCEPTIONS and PIC select `{needed}`. SYSROOT_PREFIX, unlike SYSROOT, finds the \
+            sysroot of each configuration."
         );
     }
     Ok(())
@@ -2640,6 +2705,58 @@ mod tests {
     }
 
     #[test]
+    fn test_v2_sysroot_has_to_fit() {
+        let sysroot = fake_v2_sysroot(false);
+        let info = sysroot.path().join("share/wasixv2/build-info.json");
+        let check = |args: &[&str], exceptions: WasmExceptionStyle| {
+            let mut settings = compiler_args_state_v2(args, false).user_settings;
+            settings.wasm_exceptions = exceptions;
+            settings.sysroot_location = Some(sysroot.path().to_owned());
+            check_v2_sysroot(&settings).map_err(|error| error.to_string())
+        };
+        let eh = WasmExceptionStyle::Exnref;
+        let asyncify = WasmExceptionStyle::Off;
+
+        let error = check(&["in.c"], eh).unwrap_err();
+        assert!(error.contains("is not a wasm32-wasixv2 sysroot"), "{error}");
+
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        fs::write(&info, r#"{ "config": "eh" }"#).unwrap();
+        let error = check(&["in.c"], eh).unwrap_err();
+        assert!(error.contains("too old"), "{error}");
+
+        fs::write(&info, r#"{ "config": "eh", "import_module": "wasixv2" }"#).unwrap();
+        let error = check(&["in.c"], eh).unwrap_err();
+        assert!(error.contains("imports of `wasixv2`"), "{error}");
+
+        for (config, args, exceptions, fits) in [
+            ("eh", &["in.c"][..], eh, true),
+            ("eh", &["-fPIC", "-c", "in.c"], eh, true),
+            ("eh", &["-pie", "in.c"], eh, false),
+            ("eh", &["-shared", "in.c"], eh, false),
+            ("eh", &["in.c"], asyncify, false),
+            ("ehpic", &["in.c"], eh, true),
+            ("ehpic", &["-shared", "in.c"], eh, true),
+            ("asyncify", &["in.c"], asyncify, true),
+            ("asyncify", &["-c", "in.c"], eh, false),
+        ] {
+            fs::write(
+                &info,
+                format!(r#"{{ "config": "{config}", "import_module": "{V2_IMPORT_MODULE}" }}"#),
+            )
+            .unwrap();
+            let result = check(args, exceptions);
+            assert_eq!(result.is_ok(), fits, "{config} {args:?}: {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error.contains(&format!("configuration `{config}`")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_v2_asyncify_configuration() {
         let mut user_settings = crate::args::gather_user_settings(
             &[
@@ -2694,6 +2811,7 @@ mod tests {
             assert!(link.iter().any(|a| a == flag), "{flag}: {link:?}");
         }
         assert!(!link.iter().any(|a| a.contains("exception-model")));
+        assert!(V2_ASYNCIFY_IMPORTS.contains(&format!("@{V2_IMPORT_MODULE}.clone,")));
     }
 
     #[test]
