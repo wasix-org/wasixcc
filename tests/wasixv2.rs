@@ -265,6 +265,8 @@ const PLUGIN_HOST: &str = r#"
 #include <dlfcn.h>
 #include <stdio.h>
 
+int main_only(void) { return 0; }
+
 int main(int argc, char **argv, char **envp) {
     (void)argc, (void)envp;
     void *plugin = dlopen(argv[1], RTLD_NOW);
@@ -416,11 +418,15 @@ const SYMBOLS: &str = r#"
 int state;
 static int helper(void) { return 1; }
 int public_helper(void) { return helper(); }
+__attribute__((weak)) int weak_state;
+__attribute__((weak)) int weak_helper(void) { return weak_state; }
+/* A name that libc has too. */
+int getopt(int argc, char *const argv[], const char *options) { return 0; }
 
 int greet(void) {
     int (*volatile pointer)(void) = public_helper;
     char *copy = strdup("copy");
-    state += pointer();
+    state += pointer() + weak_helper() + getopt(0, NULL, "");
     free(copy);
     return state != 1;
 }
@@ -453,8 +459,8 @@ fn own_library_comes_before_the_sysroots() {
 }
 
 /// Libraries that build systems add must not give a side module a libc of its own, or
-/// a main program a second one. What it defines itself, other modules may replace, as
-/// on Linux.
+/// a main program a second one. It uses what it defines itself, unless that is weak or
+/// has the name of something in libc.
 #[test]
 fn side_module_symbols_for_wasixv2() {
     if !toolchain_available() {
@@ -473,11 +479,16 @@ fn side_module_symbols_for_wasixv2() {
     for (compiler, args) in [
         ("wasixcc", "-pie main.c -lc -lm -o main.wasm"),
         ("wasix++", "-pie main.c -lstdc++ -lc -o main-cxx.wasm"),
+        ("wasixcc", "-pie -rdynamic main.c -o main-all.wasm"),
         (
             "wasixcc",
             "-shared side.c -lc -l:libc.a -Wl,--library=c -lstdc++ -lm -o side.so",
         ),
         ("wasixcc", "-sLINK_SYMBOLIC=yes -shared side.c -o own.so"),
+        (
+            "wasixcc",
+            "-sLINK_SYMBOLIC=no -shared side.c -o replaceable.so",
+        ),
     ] {
         let mut command = tool(dir, compiler);
         command.env("WASIXCC_SYSROOT", &sysroot);
@@ -501,14 +512,51 @@ fn side_module_symbols_for_wasixv2() {
         own.sort();
         own
     };
+    let pair = |module: &str, name: &str| (module.to_owned(), name.to_owned());
+    // The function is looked up for calls and for its address.
+    let libc = pair("env", "getopt");
+    let weak = [
+        pair("GOT.mem", "weak_state"),
+        pair("env", "getopt"),
+        pair("env", "weak_helper"),
+    ];
+    assert_eq!(own_symbols("side.so"), weak);
     assert_eq!(
-        own_symbols("side.so"),
+        own_symbols("own.so"),
+        [libc.clone(), pair("env", "weak_helper")]
+    );
+    assert_eq!(
+        own_symbols("replaceable.so"),
         [
-            ("GOT.func".into(), "public_helper".into()),
-            ("GOT.mem".into(), "state".into()),
+            pair("GOT.func", "public_helper"),
+            pair("GOT.mem", "state"),
+            pair("GOT.mem", "weak_state"),
+            libc,
+            pair("env", "weak_helper"),
         ]
     );
-    assert_eq!(own_symbols("own.so"), []);
+
+    // The main programs export libc, and more only for -rdynamic.
+    for (main, cxx, all) in [
+        ("main.wasm", false, false),
+        ("main-cxx.wasm", true, false),
+        ("main-all.wasm", false, true),
+    ] {
+        let exports = exports(&std::fs::read(dir.join(main)).unwrap());
+        for (name, expected) in [
+            ("malloc", true),
+            ("strdup", true),
+            ("__c_longjmp", true),
+            ("_Znwm", cxx),
+            ("main_only", all),
+        ] {
+            assert_eq!(
+                exports.iter().any(|n| n == name),
+                expected,
+                "{main}: {name}"
+            );
+        }
+    }
 }
 
 /// LTO compiles in the linker, and `-r` runs another linker command: both have to

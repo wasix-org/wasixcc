@@ -415,11 +415,11 @@ The following configuration options are available:
                            overriding the module's local symbols. This is
                            enabled by default for wasm32-wasi, but can be
                            disabled by setting this option to `false`. For
-                           wasm32-wasixv2 it is disabled by default, as it is
-                           for Linux toolchains: the main program and modules
-                           loaded with RTLD_GLOBAL come first. It does not
-                           affect weak functions there. This option is
-                           only relevant for shared libraries.
+                           wasm32-wasixv2 the default is `-Bsymbolic-non-weak`,
+                           which leaves out weak symbols such as C++ inline
+                           functions and type information, and `false` turns
+                           that off. This option is only relevant for shared
+                           libraries.
   GENERATE_SHELL_SCRIPT=<BOOL>
                            Whether to generate shell scripts for running
                            the resulting binary like a normal native program.

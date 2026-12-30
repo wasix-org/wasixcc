@@ -73,6 +73,10 @@ const V2_IMPORT_MODULE: &str = "wasix_v2";
 // The C++ runtime, with the names of the GNU one.
 const CXX_RUNTIME_LIBS: &[&str] = &["c++", "c++abi", "unwind", "stdc++", "supc++"];
 
+// The archives in a v2 sysroot that make up libc and the C++ runtime. Of these a
+// process has one copy, the main program's.
+const V2_RUNTIME_ARCHIVES: &[&str] = &["libc.a", "libc++.a", "libc++abi.a", "libunwind.a"];
+
 // How the v2 linker generates code for LTO objects in the configurations with
 // exception handling. The driver passes these for a link, except for the
 // exception model, without which nothing is caught.
@@ -846,12 +850,70 @@ fn link_inputs_v2(state: &State) -> Result<()> {
     let linker_path = state.user_settings.llvm_location.get_tool_path("wasm-ld");
     let sysroot_path = state.user_settings.ensure_sysroot_location()?;
 
-    let args = build_link_args_v2(state, &sysroot_path, &linker_path)?;
+    let runtime_symbols = if state.user_settings.module_kind().requires_pic() {
+        Some(v2_runtime_symbol_list(&sysroot_path)?)
+    } else {
+        None
+    };
+    let args = build_link_args_v2(
+        state,
+        &sysroot_path,
+        &linker_path,
+        runtime_symbols.as_ref().map(|file| file.path()),
+    )?;
 
     let mut command = Command::new(driver_path);
     command.args(args);
 
     run_command(command)
+}
+
+// Write a --export-dynamic-symbol-list of the names that libc and the C++ runtime
+// define. Reading them from the sysroot's archives keeps the list and the sysroot
+// in step.
+fn v2_runtime_symbol_list(sysroot_path: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut list = String::from("{\n");
+    for name in V2_RUNTIME_ARCHIVES {
+        let path = sysroot_path.join(V2_SYSROOT_LIB_DIR).join(name);
+        let archive = match std::fs::read(&path) {
+            Ok(archive) => archive,
+            // A sysroot can come without the C++ runtime; a link that needs it fails later.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Could not read {}", path.display()));
+            }
+        };
+        let symbols = archive_symbols(&archive)
+            .with_context(|| format!("{} has no symbol index", path.display()))?;
+        for symbol in symbols {
+            list.push_str(symbol);
+            list.push_str(";\n");
+        }
+    }
+    list.push_str("};\n");
+
+    let mut file = tempfile::NamedTempFile::new().context("Failed to create temporary file")?;
+    file.write_all(list.as_bytes())
+        .context("Failed to write temporary file")?;
+    Ok(file)
+}
+
+// The symbols that an archive defines, from its index: the first member, called `/`,
+// with a big-endian count, as many offsets and the names, each with a NUL at its end.
+fn archive_symbols(archive: &[u8]) -> Option<impl Iterator<Item = &str>> {
+    const HEADER_SIZE: usize = 60;
+
+    let member = archive.strip_prefix(b"!<arch>\n")?;
+    let (header, contents) = member.split_at_checked(HEADER_SIZE)?;
+    if !header.starts_with(b"/ ") {
+        return None;
+    }
+    let size = std::str::from_utf8(&header[48..58]).ok()?.trim_end();
+    let index = contents.get(..size.parse().ok()?)?;
+    let (count, index) = index.split_first_chunk()?;
+    let count = u32::from_be_bytes(*count) as usize;
+    let names = std::str::from_utf8(index.get(count.checked_mul(4)?..)?).ok()?;
+    Some(names.split_terminator('\0').take(count))
 }
 
 // A relocatable link (`-r`) merges objects into one object, without crt, libraries
@@ -878,7 +940,8 @@ fn build_relocatable_link_args_v2(state: &State) -> Result<Vec<OsString>> {
             LinkToken::Flag(flag)
                 if is_relocatable_flag(flag)
                     || flag == "-nodefaultlibs"
-                    || flag == "-nostartfiles" => {}
+                    || flag == "-nostartfiles"
+                    || flag == "-rdynamic" => {}
             LinkToken::Flag(flag) => args.push(OsString::from(flag)),
             LinkToken::Input(input) => args.push(input.clone().into_os_string()),
         }
@@ -920,11 +983,13 @@ fn archive_library(file_name: &str) -> Option<&str> {
 
 // Assemble the clang driver arguments for a v2 link (everything after the tool
 // name). Kept separate from spawning so it can be unit-tested; it only touches
-// the filesystem to check the sysroot has the libraries it links.
+// the filesystem to check the sysroot has the libraries it links. `runtime_symbols`
+// is the file from v2_runtime_symbol_list, for a link that is PIC.
 fn build_link_args_v2(
     state: &State,
     sysroot_path: &Path,
     linker_path: &Path,
+    runtime_symbols: Option<&Path>,
 ) -> Result<Vec<OsString>> {
     let link_args = &state.args.link_args;
     let no_default_libs = link_args
@@ -965,13 +1030,17 @@ fn build_link_args_v2(
             "--export-if-defined=__wasm_apply_tls_relocs",
         ];
         if matches!(kind, ModuleKind::DynamicMain) {
-            // What a main exports is an ABI: side modules bind to it by name.
-            // --export-dynamic exports what has default visibility, so the
-            // public symbols of libc and the program, and the linker's own
-            // are listed. --export-all would add libc's private ones.
+            // What a main exports is an ABI: side modules bind to it by name. As
+            // on Linux, it is only what the libraries that it is linked against
+            // need (the linker sees to that), unless there is a -rdynamic. In
+            // addition, side modules get from it libc and the C++ runtime (the
+            // list below), and the type information that makes a C++ class one
+            // type in the program and in side modules. The linker's own symbols
+            // are private, so they are listed.
             flags.extend([
                 "-pie",
-                "--export-dynamic",
+                "--export-dynamic-symbol=_ZTI*",
+                "--export-dynamic-symbol=_ZTS*",
                 "--export-memory",
                 "--export-if-defined=__indirect_function_table",
                 "--export-if-defined=__c_longjmp",
@@ -984,15 +1053,25 @@ fn build_link_args_v2(
                 "--no-entry",
                 "--unresolved-symbols=import-dynamic",
             ]);
-            // Off by default, unlike for v1: as with ELF linkers, the main program
-            // and RTLD_GLOBAL modules come first for a symbol that the module
-            // defines too, so that C++ classes have one typeinfo everywhere.
-            if state.user_settings.link_symbolic == Some(true) {
-                flags.push("-Bsymbolic");
+            // A side module uses its own symbols, whatever other modules define:
+            // two of them may contain different versions of one library. Two kinds
+            // are left to the dynamic linker. Weak ones, so that inline functions
+            // and C++ type information are the same everywhere (-Bsymbolic, which
+            // v1 uses, binds these too). And those of libc and the C++ runtime,
+            // for the case that a copy of them gets into the module nevertheless.
+            match state.user_settings.link_symbolic {
+                None => flags.push("-Bsymbolic-non-weak"),
+                Some(true) => flags.push("-Bsymbolic"),
+                Some(false) => {}
             }
         }
         for flag in flags {
             args.extend([OsString::from("-Xlinker"), OsString::from(flag)]);
+        }
+        if let Some(list) = runtime_symbols {
+            let mut flag = OsString::from("--export-dynamic-symbol-list=");
+            flag.push(list);
+            args.extend([OsString::from("-Xlinker"), flag]);
         }
     }
 
@@ -1064,6 +1143,13 @@ fn build_link_args_v2(
             LinkToken::Flag(flag) if flag == "-nodefaultlibs" => {}
             LinkToken::Flag(flag) if flag == "-nostartfiles" => {
                 args.push(OsString::from("-nostartfiles"))
+            }
+            // The driver does not pass it on for WebAssembly. It is about what side
+            // modules can use, so it means nothing for a static program.
+            LinkToken::Flag(flag) if flag == "-rdynamic" => {
+                if matches!(kind, ModuleKind::DynamicMain) {
+                    args.extend(["-Xlinker", "--export-dynamic"].map(OsString::from));
+                }
             }
             // The driver puts these before the sysroot's directory, so that a project's
             // own library comes before one of the same name in the sysroot.
@@ -2402,12 +2488,19 @@ mod tests {
     }
 
     fn rendered_link_args_v2(state: &State, sysroot: &Path) -> Result<Vec<String>> {
-        Ok(
-            build_link_args_v2(state, sysroot, Path::new("/llvm/bin/wasm-ld"))?
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect(),
-        )
+        Ok(build_link_args_v2(
+            state,
+            sysroot,
+            Path::new("/llvm/bin/wasm-ld"),
+            state
+                .user_settings
+                .module_kind()
+                .requires_pic()
+                .then_some(Path::new("/libc.list")),
+        )?
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect())
     }
 
     #[test]
@@ -2697,17 +2790,18 @@ mod tests {
             "--experimental-pic",
             "-pie",
             "--export-if-defined=__indirect_function_table",
-            "--export-dynamic",
+            "--export-dynamic-symbol-list=/libc.list",
+            "--export-dynamic-symbol=_ZTI*",
+            "--export-dynamic-symbol=_ZTS*",
             "--whole-archive",
             "--export-if-defined=__c_longjmp",
         ] {
             assert!(flags.iter().any(|f| f == flag), "{flag}: {flags:?}");
         }
-        assert!(
-            !flags
-                .iter()
-                .any(|f| f == "--table-base=3" || f == "--export-table" || f == "--export-all")
-        );
+        assert!(!flags.iter().any(|f| f == "--table-base=3"
+            || f == "--export-table"
+            || f == "--export-all"
+            || f == "--export-dynamic"));
         // A C++ main has the whole C++ runtime for its side modules.
         let cxx_root = fake_v2_sysroot(true);
         let cxx = compiler_args_state_v2(&["-pie", "main.o"], true);
@@ -2723,6 +2817,7 @@ mod tests {
             "-shared",
             "--unresolved-symbols=import-dynamic",
             "--export=__wasm_init_tls",
+            "--export-dynamic-symbol-list=/libc.list",
         ] {
             assert!(flags.iter().any(|f| f == flag), "{flag}: {flags:?}");
         }
@@ -2755,13 +2850,85 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_link_symbolic_is_opt_in() {
+    fn test_v2_rdynamic() {
+        let sysroot = fake_v2_sysroot(false);
+        let exports_all = |args: &[&str]| {
+            rendered_link_args_v2(&compiler_args_state_v2(args, false), sysroot.path())
+                .unwrap()
+                .iter()
+                .any(|a| a == "--export-dynamic")
+        };
+        assert!(!exports_all(&["-pie", "in.o"]));
+        assert!(exports_all(&["-pie", "-rdynamic", "in.o"]));
+        assert!(exports_all(&["-pie", "-Wl,--export-dynamic", "in.o"]));
+        // Nothing can load a side module into a static program.
+        assert!(!exports_all(&["-rdynamic", "in.o"]));
+
+        let state = compiler_args_state_v2(&["-r", "-rdynamic", "in.o"], false);
+        let args = build_relocatable_link_args_v2(&state).unwrap();
+        assert!(!args.iter().any(|a| a == "-rdynamic"));
+    }
+
+    #[test]
+    fn test_v2_runtime_symbol_list() {
+        // The index of `llvm-ar rcs libc.a a.o` with two symbols.
+        let archive = |symbols: &[&str]| {
+            let mut index = (symbols.len() as u32).to_be_bytes().to_vec();
+            index.resize(4 + 4 * symbols.len(), 0);
+            for symbol in symbols {
+                index.extend(symbol.bytes().chain([0]));
+            }
+            index.resize(index.len().next_multiple_of(2), 0);
+            let header = format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "/",
+                0,
+                0,
+                0,
+                0,
+                index.len()
+            );
+            [b"!<arch>\n", header.as_bytes(), &index, b"a.o/ ..."].concat()
+        };
+        let sysroot = fake_v2_sysroot(false);
+        let lib_dir = sysroot.path().join(V2_SYSROOT_LIB_DIR);
+        fs::write(lib_dir.join("libc.a"), archive(&["free", "malloc"])).unwrap();
+        fs::write(lib_dir.join("libc++.a"), archive(&["_ZdlPv"])).unwrap();
+        fs::write(lib_dir.join("libother.a"), archive(&["other"])).unwrap();
+        let list = v2_runtime_symbol_list(sysroot.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(list.path()).unwrap(),
+            "{\nfree;\nmalloc;\n_ZdlPv;\n};\n"
+        );
+
+        for broken in [
+            &b""[..],
+            b"!<arch>\n",
+            b"!<arch>\na.o/",
+            &archive(&["free"])[..70],
+        ] {
+            fs::write(lib_dir.join("libc.a"), broken).unwrap();
+            assert!(v2_runtime_symbol_list(sysroot.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_link_symbolic() {
+        let symbolic = |args: Vec<String>| -> Vec<String> {
+            args.into_iter()
+                .filter(|a| a.starts_with("-Bsymbolic"))
+                .collect()
+        };
         let sysroot = fake_v2_sysroot(false);
         let mut state = compiler_args_state_v2(&["-shared", "in.o"], false);
-        for (setting, symbolic) in [(None, false), (Some(false), false), (Some(true), true)] {
+        for (setting, expected) in [
+            (None, &["-Bsymbolic-non-weak"][..]),
+            (Some(false), &[]),
+            (Some(true), &["-Bsymbolic"]),
+        ] {
             state.user_settings.link_symbolic = setting;
             let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
-            assert_eq!(args.iter().any(|a| a == "-Bsymbolic"), symbolic);
+            assert_eq!(symbolic(args), expected);
         }
         // v1 keeps its default.
         let mut state = compiler_args_state(&["-shared", "in.o"], false);
@@ -2821,7 +2988,7 @@ mod tests {
         state.user_settings.link_symbolic = Some(true);
         let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
         assert_eq!(args.iter().filter(|a| *a == "-lc").count(), 2);
-        assert!(!args.iter().any(|a| a == "-Bsymbolic"));
+        assert!(!args.iter().any(|a| a.starts_with("-Bsymbolic")));
 
         let exports_tags = |args: &[&str]| {
             rendered_link_args_v2(&compiler_args_state_v2(args, false), sysroot.path())

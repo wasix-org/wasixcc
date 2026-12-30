@@ -326,6 +326,10 @@ fn process_compiler_flags<'a>(
             Flag::Simple("-nostartfiles") => {
                 raw_link_tokens.push("-nostartfiles".to_owned());
             }
+            // v1 programs always export everything.
+            Flag::Simple("-rdynamic") if user_settings.target.is_v2() => {
+                raw_link_tokens.push("-rdynamic".to_owned());
+            }
             Flag::Simple(flag) | Flag::WithValue(flag, _, _)
                 if CLANG_FLAGS_TO_FORWARD_TO_WASM_LD.contains(flag) =>
             {

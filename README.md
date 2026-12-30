@@ -126,7 +126,7 @@ summary is provided here for reference:
 | `MODULE_KIND`                   | Module type (static-main, dynamic-main, shared-library, object-file)                           |
 | `WASM_EXCEPTIONS`               | Enable WASM exception handling. (yes, no, legacy, exnref)                                              |
 | `PIC`                           | Enable position-independent code                                                               |
-| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for WASIX v1, no for WASIX v2)                  |
+| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for v1, `-Bsymbolic-non-weak` for v2)            |
 | `GENERATE_SHELL_SCRIPT`         | Generate a shell script for running the resulting WASM binary as if it was a native executable |
 | `SHELL_SCRIPT_WASMER_ARGS`      | Specify wasmer args for running the WASM binary in the shell script                            |
 | `DISCARD_UNSUPPORTED_FLAGS`     | Some flags that you would use with native tools don't work when targeting WASIX. Discard them. |
@@ -293,42 +293,57 @@ throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
 `<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch
 yet; build it with libc2's `wasixv2/build-sysroot.sh --config ehpic`.
 
-A dynamic main program contains the whole libc, and a side module has none of its
-own: it binds, by name, to what the main program exports. These are the symbols
-with default visibility (`--export-dynamic`), so libc's public functions but not
-its private ones. The compiler's helper functions, for `long double` or `__int128`,
-are private too, so each side module links those that it uses.
+A process has one libc and one libc++, those of the main program. A dynamic main
+program contains the whole libc, and a side module never links the sysroot's libc or
+C++ runtime, not even with `-lc` or `-lstdc++`, which some build systems add: a second
+libc has its own heap, streams and `errno`, which crashes. The compiler's helper
+functions, for `long double` or `__int128`, have no state, and each side module links
+those that it uses.
 
-A side module never links the sysroot's libc or C++ runtime, not even with `-lc` or
-`-lstdc++`, which some build systems add: a second copy of their state crashes.
+A main program exports, for side modules to bind to by name:
 
-If a side module and another module define the same symbol, it works as on Linux for
-a main program linked with `-rdynamic`, because a v2 main program always exports its
-own symbols, and side modules are not linked with `-Bsymbolic`:
+- libc's public symbols, and with `wasix++` those of libc++, libc++abi and libunwind;
+- the type information of its C++ classes;
+- what the side modules on its link command line need;
+- **with `-rdynamic`** (or `-Wl,--export-dynamic`), all of its symbols that have default
+  visibility.
 
-- The main program's definition is used, then that of modules loaded with
-  `RTLD_GLOBAL`, then the module's own. Modules loaded with `RTLD_LOCAL` (the default
-  of `dlopen`) do not see each other's symbols.
-- So if the main program and a plugin both define `int config`, the plugin uses the
-  program's. If both define a function `usage`, a pointer to it in the plugin is to
-  the program's, and a call through the pointer traps if the parameters or the result
-  differ. Without `-rdynamic`, both would be separate on Linux.
-- Direct calls are different from Linux: a module calls its own function, whatever
-  others define. Only weak functions, which include C++ inline functions and
-  templates, are looked up for calls too.
-- A C++ class that the main program and a plugin define is one type, so exceptions of
-  it are caught by type. Two `RTLD_LOCAL` plugins each have their own if the main
-  program does not define it: such an exception from the other plugin only reaches
+So as on Linux, link a program with `-rdynamic` if the modules that it opens with
+`dlopen` use its own functions or variables. **Python is such a program: without
+`-rdynamic` no extension module loads**, because they all use Python's C API. Its build
+does not pass the flag for unknown platforms (`LINKFORSHARED` is empty).
+
+If a side module and other modules define the same symbol, the side module uses its own
+one, so that a plugin and the program can contain different versions of one library, for
+example of OpenSSL. This is the default of v1 too. Two kinds of symbols are shared:
+
+- Weak symbols, which C++ inline functions, templates and type information are. The
+  main program's definition is used if it exports one, then that of modules loaded with
+  `RTLD_GLOBAL`, then the module's own. A C++ class that the main program and a side
+  module define is therefore one type, and exceptions of it are caught by type.
+- The names of libc and the C++ runtime. A side module that has a `malloc` and `free` of
+  its own uses the main program's, as on Linux.
+
+Differences from Linux:
+
+- A side module on the main program's link command line also uses its own symbols. On
+  Linux, it uses the main program's, as every side module does with `-rdynamic`.
+- Two modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not share a C++ class
+  that the main program lacks: an exception of it from the other module only reaches
   `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name.
 
-Build a side module with `-fvisibility=hidden`, and mark what it exports, to keep all
-of its other symbols to itself. `LINK_SYMBOLIC=yes` (`-Bsymbolic`) does it for its
-variables and functions, but not for weak functions. With either, a class
-that the main program defines as well is not the same type any more.
+These are the linker options `-Bsymbolic-non-weak` and `--export-dynamic-symbol-list`,
+the latter with the names in the sysroot's archives. `LINK_SYMBOLIC=yes` links side
+modules with `-Bsymbolic` instead, so that weak variables and type information are their
+own as well, and `LINK_SYMBOLIC=no` with neither, so that other modules' symbols come
+first, except for direct calls. `-fvisibility=hidden` keeps all symbols of a side module
+to itself except for those that are marked. A class that is hidden or linked with
+`-Bsymbolic` is not the same type as the main program's.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads
-C++ side modules.
+C++ side modules; Python needs it for extension modules written in C++, which
+otherwise fail to load with a missing symbol such as `_ZdlPvm`.
 
 The asyncify configuration has no dynamic linking.
 
@@ -397,6 +412,18 @@ For WASIX v2, use [wasixv2-toolchain.cmake](./wasixv2-toolchain.cmake)
 instead. It selects v2 through `CMAKE_<LANG>_COMPILER_TARGET` and finds the v2
 sysroot itself (via `wasixccenv -sTARGET=wasm32-wasixv2 print-sysroot`, unless
 `WASIX_SYSROOT` is set). With Autotools, export `WASIXCC_TARGET=wasm32-wasixv2`.
+
+### Programs with plugins (v2)
+
+A v2 program that loads side modules needs `-pie` or `WASIXCC_PIC=yes`, and `-rdynamic`
+if they use its symbols (see [Dynamic linking (v2)](#dynamic-linking-v2)). Export
+`WASIXCC_PIC=yes` for the configuration and the build, and add `-rdynamic` like this:
+
+| Build system | How |
+| --- | --- |
+| CMake | `set_target_properties(<program> PROPERTIES ENABLE_EXPORTS ON)`, with the v2 toolchain file. Build the plugins with `add_library(<plugin> MODULE ...)` |
+| Meson | `executable(..., export_dynamic: true)`, and `shared_module()` for the plugins |
+| Autotools, make | Add `-rdynamic` to `LDFLAGS`; it has no effect on side modules and static programs. For CPython, set `LINKFORSHARED=-rdynamic` when running `make` |
 
 ## Contributing
 

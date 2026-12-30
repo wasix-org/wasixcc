@@ -40,6 +40,11 @@ set(CMAKE_RANLIB wasixranlib)
 # is not the one found above.
 set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
 
+# For ENABLE_EXPORTS: a program that loads modules which use its own symbols. CMake
+# has no flag for it, because it does not know the platform.
+set(CMAKE_EXE_EXPORTS_C_FLAG -rdynamic)
+set(CMAKE_EXE_EXPORTS_CXX_FLAG -rdynamic)
+
 # Don't look in the sysroot for executables to run during the build
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 # Only look in the sysroot (not in the host paths) for the rest
