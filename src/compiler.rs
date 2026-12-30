@@ -853,8 +853,17 @@ fn build_link_args_v2(
         // The same order the driver uses: C++ runtime, -lpthread -lc, builtins.
         if state.cxx || state.user_settings.include_cpp_symbols {
             ensure_v2_libcxx(sysroot_path)?;
+            // Side modules resolve the C++ runtime against the dynamic main,
+            // so it needs all of it, as for v1.
+            let whole = matches!(kind, ModuleKind::DynamicMain);
+            if whole {
+                args.extend(["-Xlinker", "--whole-archive"].map(OsString::from));
+            }
             args.push(OsString::from("-lc++"));
             args.push(OsString::from("-lc++abi"));
+            if whole {
+                args.extend(["-Xlinker", "--no-whole-archive"].map(OsString::from));
+            }
         }
 
         args.push(OsString::from("-lpthread"));
@@ -2457,6 +2466,14 @@ mod tests {
                 .iter()
                 .any(|f| f == "--table-base=3" || f == "--export-table" || f == "--export-all")
         );
+        // A C++ main has the whole C++ runtime for its side modules.
+        let cxx_root = fake_v2_sysroot(true);
+        let cxx = compiler_args_state_v2(&["-pie", "main.o"], true);
+        let flags = rendered_link_args_v2(&cxx, cxx_root.path()).unwrap();
+        let runtime = flags.iter().position(|f| f == "-lc++").unwrap();
+        assert_eq!(flags[runtime - 1], "--whole-archive");
+        assert_eq!(flags[runtime + 1], "-lc++abi");
+        assert_eq!(flags[runtime + 3], "--no-whole-archive");
         let side = compiler_args_state_v2(&["-shared", "plugin.o"], false);
         let flags = rendered_link_args_v2(&side, Path::new("/empty")).unwrap();
         for flag in [
