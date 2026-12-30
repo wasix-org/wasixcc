@@ -409,6 +409,79 @@ fn compile_and_link_cxx_side_module_for_wasixv2() {
     );
 }
 
+const SYMBOLS: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+
+int state;
+static int helper(void) { return 1; }
+int public_helper(void) { return helper(); }
+
+int greet(void) {
+    int (*volatile pointer)(void) = public_helper;
+    char *copy = strdup("copy");
+    state += pointer();
+    free(copy);
+    return state != 1;
+}
+"#;
+
+/// Libraries that build systems add must not give a side module a libc of its own, or
+/// a main program a second one. What it defines itself, other modules may replace, as
+/// on Linux.
+#[test]
+fn side_module_symbols_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
+    if !sysroot.join("lib/wasm32-wasixv2/libc++.a").exists() {
+        eprintln!("skipping: no libc++ in {}", sysroot.display());
+        return;
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("main.c"), PLUGIN_HOST).unwrap();
+    std::fs::write(dir.join("side.c"), SYMBOLS).unwrap();
+    for (compiler, args) in [
+        ("wasixcc", "-pie main.c -lc -lm -o main.wasm"),
+        ("wasix++", "-pie main.c -lstdc++ -lc -o main-cxx.wasm"),
+        ("wasixcc", "-shared side.c -lc -lstdc++ -lm -o side.so"),
+        ("wasixcc", "-sLINK_SYMBOLIC=yes -shared side.c -o own.so"),
+    ] {
+        let mut command = tool(dir, compiler);
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
+        run(command);
+    }
+
+    let own_symbols = |file: &str| -> Vec<(String, String)> {
+        let module = std::fs::read(dir.join(file)).unwrap();
+        let exports = exports(&module);
+        for name in ["malloc", "free", "__c_longjmp", "__cpp_exception"] {
+            assert!(!exports.iter().any(|n| n == name), "{file} exports {name}");
+        }
+        let imports = imports(&module);
+        assert!(imports.contains(&("env".into(), "strdup".into())));
+        assert!(imports.iter().all(|(module, _)| module != "wasix_v2"));
+        let mut own: Vec<_> = imports
+            .into_iter()
+            .filter(|(_, name)| exports.contains(name))
+            .collect();
+        own.sort();
+        own
+    };
+    assert_eq!(
+        own_symbols("side.so"),
+        [
+            ("GOT.func".into(), "public_helper".into()),
+            ("GOT.mem".into(), "state".into()),
+        ]
+    );
+    assert_eq!(own_symbols("own.so"), []);
+}
+
 /// LTO compiles in the linker, and `-r` runs another linker command: both have to
 /// give the same kind of program as an ordinary build.
 #[test]

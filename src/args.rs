@@ -181,7 +181,7 @@ pub struct UserSettings {
     pub module_kind: Option<ModuleKind>,            // key name: MODULE_KIND
     pub wasm_exceptions: WasmExceptionStyle,        // key name: WASM_EXCEPTIONS
     pub pic: bool,                                  // key name: PIC
-    pub link_symbolic: bool,                        // key name: LINK_SYMBOLIC
+    pub link_symbolic: Option<bool>,                // key name: LINK_SYMBOLIC
     pub generate_shell_script: bool,                // key name: GENERATE_SHELL_SCRIPT
     pub shell_script_wasmer_args: Vec<String>,      // key name: SHELL_SCRIPT_WASMER_ARGS
     pub discard_unsupported_flags: bool,            // key name: DISCARD_UNSUPPORTED_FLAGS
@@ -443,9 +443,12 @@ pub fn gather_user_settings(
     };
 
     let link_symbolic = match try_get_user_setting_value("LINK_SYMBOLIC", args, envs)? {
-        Some(value) => read_bool_user_setting(&value)
-            .with_context(|| format!("Invalid value {value} for LINK_SYMBOLIC"))?,
-        None => true,
+        Some(value) => Some(
+            read_bool_user_setting(&value)
+                .with_context(|| format!("Invalid value {value} for LINK_SYMBOLIC"))?,
+        ),
+        // The default depends on the target, which arguments can still change.
+        None => None,
     };
 
     let generate_shell_script =

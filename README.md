@@ -126,7 +126,7 @@ summary is provided here for reference:
 | `MODULE_KIND`                   | Module type (static-main, dynamic-main, shared-library, object-file)                           |
 | `WASM_EXCEPTIONS`               | Enable WASM exception handling. (yes, no, legacy, exnref)                                              |
 | `PIC`                           | Enable position-independent code                                                               |
-| `LINK_SYMBOLIC`                 | Enable -Bsymbolic linking (enabled by default)                                                 |
+| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for WASIX v1, no for WASIX v2)                  |
 | `GENERATE_SHELL_SCRIPT`         | Generate a shell script for running the resulting WASM binary as if it was a native executable |
 | `SHELL_SCRIPT_WASMER_ARGS`      | Specify wasmer args for running the WASM binary in the shell script                            |
 | `DISCARD_UNSUPPORTED_FLAGS`     | Some flags that you would use with native tools don't work when targeting WASIX. Discard them. |
@@ -298,6 +298,23 @@ own: it binds, by name, to what the main program exports. These are the symbols
 with default visibility (`--export-dynamic`), so libc's public functions but not
 its private ones. The compiler's helper functions, for `long double` or `__int128`,
 are private too, so each side module links those that it uses.
+
+A side module never links libc or the C++ runtime, not even with `-lc` or
+`-lstdc++`, which some build systems add: a second copy of their state crashes.
+
+If a side module and another module define the same symbol, it works as with Linux
+toolchains, which do not use `-Bsymbolic` by default:
+
+- The main program's definition is used, then that of modules loaded with
+  `RTLD_GLOBAL`, then the module's own. So a C++ class that several modules define
+  has one typeinfo, and they can catch each other's exceptions by type.
+- Modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not see each other's
+  symbols, and each has its own variables.
+- One difference: a module calls its own functions directly, so another definition
+  replaces only the function's address, not such calls.
+
+`LINK_SYMBOLIC=yes` makes a side module use its own definitions. So does
+`-fvisibility=hidden`, which also keeps them from the other modules.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads

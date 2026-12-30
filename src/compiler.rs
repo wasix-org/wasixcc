@@ -70,6 +70,13 @@ const V2_BUILTINS_LIB: &str = "libclang_rt.builtins.a";
 // so it has to be the one V2_ASYNCIFY_IMPORTS names.
 const V2_IMPORT_MODULE: &str = "wasix_v2";
 
+// The libraries whose contents are all in v2's libc.a. (libutil is empty too, but
+// projects have libraries of that name.)
+const V2_LIBC_LIBS: &[&str] = &["c", "m", "pthread", "dl", "rt", "crypt", "resolv", "xnet"];
+
+// The C++ runtime, with the names of the GNU one.
+const CXX_RUNTIME_LIBS: &[&str] = &["c++", "c++abi", "unwind", "stdc++", "supc++"];
+
 // How the v2 linker generates code for LTO objects in the configurations with
 // exception handling. The driver passes these for a link, except for the
 // exception model, without which nothing is caught.
@@ -673,6 +680,7 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
     let sysroot = user_settings.ensure_sysroot_location()?;
     let shown = sysroot.display();
     let rebuild = "Install or build a current one";
+    let update = "Update wasixcc, or use a sysroot of the version it was made for";
 
     let info = match std::fs::read(sysroot.join(BUILD_INFO)) {
         Ok(info) => info,
@@ -690,7 +698,9 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
         Some(V2_IMPORT_MODULE) => {}
         Some(module) => bail!(
             "The wasm32-wasixv2 sysroot at {shown} is for another version of the WASIX v2 ABI: \
-            its syscalls are imports of `{module}`, not of `{V2_IMPORT_MODULE}`. {rebuild}."
+            its syscalls are imports of `{module}`, not of `{V2_IMPORT_MODULE}`. {}.",
+            // The name from before the ABI was stable; any other is a later one.
+            if module == "wasixv2" { rebuild } else { update }
         ),
         None => bail!(
             "The wasm32-wasixv2 sysroot at {shown} is too old for this wasixcc: its {BUILD_INFO} \
@@ -698,7 +708,17 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
         ),
     }
 
-    let config = info["config"].as_str().unwrap_or("unknown");
+    let config = match info["config"].as_str() {
+        Some(config @ ("eh" | "ehpic" | "asyncify")) => config,
+        Some(config) => bail!(
+            "The wasm32-wasixv2 sysroot at {shown} has the build configuration `{config}`, which \
+            this wasixcc does not know. {update}."
+        ),
+        None => bail!(
+            "The wasm32-wasixv2 sysroot at {shown} is incomplete: its {BUILD_INFO} does not name \
+            its build configuration (`config`). {rebuild}."
+        ),
+    };
     // The two configurations with exception handling have the same headers, and
     // position-independent libraries also work in a static program.
     let eh = matches!(config, "eh" | "ehpic");
@@ -917,8 +937,6 @@ fn build_link_args_v2(
             "--export=__tls_align",
             "--export-if-defined=__wasm_apply_data_relocs",
             "--export-if-defined=__wasm_apply_tls_relocs",
-            "--export-if-defined=__c_longjmp",
-            "--export-if-defined=__cpp_exception",
         ];
         if matches!(kind, ModuleKind::DynamicMain) {
             // What a main exports is an ABI: side modules bind to it by name.
@@ -930,6 +948,8 @@ fn build_link_args_v2(
                 "--export-dynamic",
                 "--export-memory",
                 "--export-if-defined=__indirect_function_table",
+                "--export-if-defined=__c_longjmp",
+                "--export-if-defined=__cpp_exception",
             ]);
         } else {
             args.push(OsString::from("-nostartfiles"));
@@ -938,6 +958,12 @@ fn build_link_args_v2(
                 "--no-entry",
                 "--unresolved-symbols=import-dynamic",
             ]);
+            // Off by default, unlike for v1: as with ELF linkers, the main program
+            // and RTLD_GLOBAL modules come first for a symbol that the module
+            // defines too, so that C++ classes have one typeinfo everywhere.
+            if state.user_settings.link_symbolic == Some(true) {
+                flags.push("-Bsymbolic");
+            }
         }
         for flag in flags {
             args.extend([OsString::from("-Xlinker"), OsString::from(flag)]);
@@ -963,9 +989,39 @@ fn build_link_args_v2(
         args.push(OsString::from(flag));
     }
 
+    // Libraries to leave out, although the user names them. A side module takes libc
+    // and the C++ runtime from the main program; a second copy of their state in the
+    // module crashes. A dynamic main program gets them whole below, and all of their
+    // symbols would be duplicates.
+    let links_cxx = state.cxx || state.user_settings.include_cpp_symbols;
+    let provided = |library: &str| {
+        let libc = V2_LIBC_LIBS.contains(&library);
+        let cxx = CXX_RUNTIME_LIBS.contains(&library);
+        match kind {
+            ModuleKind::SharedLibrary => libc || cxx,
+            ModuleKind::DynamicMain => !no_default_libs && (libc || (cxx && links_cxx)),
+            _ => false,
+        }
+    };
+
     // The user's link tokens, in order. Flags go to wasm-ld verbatim through
     // -Xlinker, which (unlike -Wl,) never splits a flag at commas.
-    for token in link_args {
+    let mut tokens = link_args.iter().peekable();
+    while let Some(token) = tokens.next() {
+        // -l<name>, or -l and <name>
+        let library = match (token, tokens.peek()) {
+            (LinkToken::Flag(flag), Some(LinkToken::Flag(name))) if flag == "-l" => Some(name),
+            (LinkToken::Flag(flag), _) => flag.strip_prefix("-l").map(|_| flag),
+            _ => None,
+        };
+        if let Some(library) = library
+            && provided(library.strip_prefix("-l").unwrap_or(library))
+        {
+            if matches!(token, LinkToken::Flag(flag) if flag == "-l") {
+                tokens.next();
+            }
+            continue;
+        }
         match token {
             LinkToken::Flag(flag) if flag == "-nodefaultlibs" => {}
             LinkToken::Flag(flag) if flag == "-nostartfiles" => {
@@ -986,7 +1042,7 @@ fn build_link_args_v2(
 
     if !no_default_libs && !matches!(kind, ModuleKind::SharedLibrary) {
         // The same order the driver uses: C++ runtime, -lpthread -lc, builtins.
-        if state.cxx || state.user_settings.include_cpp_symbols {
+        if links_cxx {
             ensure_v2_libcxx(sysroot_path)?;
             // Side modules resolve the C++ runtime against the dynamic main,
             // so it needs all of it, as for v1.
@@ -1185,7 +1241,7 @@ fn build_link_args(
             push("-shared");
             push("--no-entry");
             push("--unresolved-symbols=import-dynamic");
-            if state.user_settings.link_symbolic {
+            if state.user_settings.link_symbolic.unwrap_or(true) {
                 push("-Bsymbolic");
             }
         }
@@ -2656,6 +2712,65 @@ mod tests {
     }
 
     #[test]
+    fn test_v2_link_symbolic_is_opt_in() {
+        let sysroot = fake_v2_sysroot(false);
+        let mut state = compiler_args_state_v2(&["-shared", "in.o"], false);
+        for (setting, symbolic) in [(None, false), (Some(false), false), (Some(true), true)] {
+            state.user_settings.link_symbolic = setting;
+            let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
+            assert_eq!(args.iter().any(|a| a == "-Bsymbolic"), symbolic);
+        }
+        // v1 keeps its default.
+        let mut state = compiler_args_state(&["-shared", "in.o"], false);
+        for (setting, symbolic) in [(None, true), (Some(false), false), (Some(true), true)] {
+            state.user_settings.link_symbolic = setting;
+            let args = build_link_args(&state, Path::new("/l"), Path::new("/l/w")).unwrap();
+            assert_eq!(args.iter().any(|a| a == "-Bsymbolic"), symbolic);
+        }
+    }
+
+    #[test]
+    fn test_v2_libraries_of_the_main_program() {
+        let sysroot = fake_v2_sysroot(true);
+        let user = "-lfoo -lc -l c -lm -lpthread -ldl -lstdc++ -lc++ -lc++abi -lunwind -lutil";
+        let libraries = |first: &[&str], cxx: bool| -> Vec<String> {
+            let args: Vec<&str> = first.iter().copied().chain(user.split(' ')).collect();
+            rendered_link_args_v2(&compiler_args_state_v2(&args, cxx), sysroot.path())
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.starts_with("-l") || a == "c")
+                .collect()
+        };
+        // A side module has neither libc nor the C++ runtime.
+        for args in [
+            &["-shared", "in.o"][..],
+            &["-shared", "-nodefaultlibs", "in.o"],
+        ] {
+            assert_eq!(libraries(args, true), ["-lfoo", "-lutil"], "{args:?}");
+        }
+        // A dynamic main program has each once, whole.
+        assert_eq!(
+            libraries(&["-pie", "in.o"], true),
+            ["-lfoo", "-lutil", "-lc++", "-lc++abi", "-lpthread", "-lc"]
+        );
+        // A static one links on demand, and repeating a library is harmless.
+        let mut state = compiler_args_state_v2(&["in.o", "-lc", "-lm"], false);
+        state.user_settings.link_symbolic = Some(true);
+        let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
+        assert_eq!(args.iter().filter(|a| *a == "-lc").count(), 2);
+        assert!(!args.iter().any(|a| a == "-Bsymbolic"));
+
+        let exports_tags = |args: &[&str]| {
+            rendered_link_args_v2(&compiler_args_state_v2(args, false), sysroot.path())
+                .unwrap()
+                .iter()
+                .any(|a| a.contains("__c_longjmp") || a.contains("__cpp_exception"))
+        };
+        assert!(exports_tags(&["-pie", "in.o"]));
+        assert!(!exports_tags(&["-shared", "in.o"]));
+    }
+
+    #[test]
     fn test_v2_user_visibility_wins_in_pic_builds() {
         let state = compiler_args_state_v2(&["-shared", "-fvisibility=hidden", "in.c"], false);
         let args = rendered_compile_args(&state);
@@ -2725,9 +2840,34 @@ mod tests {
         let error = check(&["in.c"], eh).unwrap_err();
         assert!(error.contains("too old"), "{error}");
 
-        fs::write(&info, r#"{ "config": "eh", "import_module": "wasixv2" }"#).unwrap();
-        let error = check(&["in.c"], eh).unwrap_err();
-        assert!(error.contains("imports of `wasixv2`"), "{error}");
+        // An older ABI, a newer one, and a configuration from later or missing.
+        for (contents, problem, advice) in [
+            (
+                r#"{ "config": "eh", "import_module": "wasixv2" }"#,
+                "imports of `wasixv2`",
+                "build a current one",
+            ),
+            (
+                r#"{ "config": "eh", "import_module": "wasix_v3" }"#,
+                "imports of `wasix_v3`",
+                "Update wasixcc",
+            ),
+            (
+                r#"{ "config": "new", "import_module": "wasix_v2" }"#,
+                "configuration `new`, which this wasixcc does not know",
+                "Update wasixcc",
+            ),
+            (
+                r#"{ "import_module": "wasix_v2" }"#,
+                "does not name its build configuration",
+                "build a current one",
+            ),
+        ] {
+            fs::write(&info, contents).unwrap();
+            let error = check(&["in.c"], eh).unwrap_err();
+            assert!(error.contains(problem), "{error}");
+            assert!(error.contains(advice), "{error}");
+        }
 
         for (config, args, exceptions, fits) in [
             ("eh", &["in.c"][..], eh, true),
