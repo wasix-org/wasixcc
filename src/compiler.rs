@@ -784,10 +784,13 @@ fn build_link_args_v2(
             "--export-if-defined=__cpp_exception",
         ];
         if matches!(kind, ModuleKind::DynamicMain) {
+            // What a main exports is an ABI: side modules bind to it by name.
+            // --export-dynamic exports what has default visibility, so the
+            // public symbols of libc and the program, and the linker's own
+            // are listed. --export-all would add libc's private ones.
             flags.extend([
                 "-pie",
                 "--export-dynamic",
-                "--export-all",
                 "--export-memory",
                 "--export-if-defined=__indirect_function_table",
             ]);
@@ -2443,7 +2446,7 @@ mod tests {
             "--experimental-pic",
             "-pie",
             "--export-if-defined=__indirect_function_table",
-            "--export-all",
+            "--export-dynamic",
             "--whole-archive",
             "--export-if-defined=__c_longjmp",
         ] {
@@ -2452,7 +2455,7 @@ mod tests {
         assert!(
             !flags
                 .iter()
-                .any(|f| f == "--table-base=3" || f == "--export-table")
+                .any(|f| f == "--table-base=3" || f == "--export-table" || f == "--export-all")
         );
         let side = compiler_args_state_v2(&["-shared", "plugin.o"], false);
         let flags = rendered_link_args_v2(&side, Path::new("/empty")).unwrap();
