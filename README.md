@@ -299,22 +299,32 @@ with default visibility (`--export-dynamic`), so libc's public functions but not
 its private ones. The compiler's helper functions, for `long double` or `__int128`,
 are private too, so each side module links those that it uses.
 
-A side module never links libc or the C++ runtime, not even with `-lc` or
+A side module never links the sysroot's libc or C++ runtime, not even with `-lc` or
 `-lstdc++`, which some build systems add: a second copy of their state crashes.
 
-If a side module and another module define the same symbol, it works as with Linux
-toolchains, which do not use `-Bsymbolic` by default:
+If a side module and another module define the same symbol, it works as on Linux for
+a main program linked with `-rdynamic`, because a v2 main program always exports its
+own symbols, and side modules are not linked with `-Bsymbolic`:
 
 - The main program's definition is used, then that of modules loaded with
-  `RTLD_GLOBAL`, then the module's own. So a C++ class that several modules define
-  has one typeinfo, and they can catch each other's exceptions by type.
-- Modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not see each other's
-  symbols, and each has its own variables.
-- One difference: a module calls its own functions directly, so another definition
-  replaces only the function's address, not such calls.
+  `RTLD_GLOBAL`, then the module's own. Modules loaded with `RTLD_LOCAL` (the default
+  of `dlopen`) do not see each other's symbols.
+- So if the main program and a plugin both define `int config`, the plugin uses the
+  program's. If both define a function `usage`, a pointer to it in the plugin is to
+  the program's, and a call through the pointer traps if the parameters or the result
+  differ. Without `-rdynamic`, both would be separate on Linux.
+- Direct calls are different from Linux: a module calls its own function, whatever
+  others define. Only weak functions, which include C++ inline functions and
+  templates, are looked up for calls too.
+- A C++ class that the main program and a plugin define is one type, so exceptions of
+  it are caught by type. Two `RTLD_LOCAL` plugins each have their own if the main
+  program does not define it: such an exception from the other plugin only reaches
+  `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name.
 
-`LINK_SYMBOLIC=yes` makes a side module use its own definitions. So does
-`-fvisibility=hidden`, which also keeps them from the other modules.
+Build a side module with `-fvisibility=hidden`, and mark what it exports, to keep all
+of its other symbols to itself. `LINK_SYMBOLIC=yes` (`-Bsymbolic`) does it for its
+variables and functions, but not for weak functions. With either, a class
+that the main program defines as well is not the same type any more.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads

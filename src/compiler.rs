@@ -70,10 +70,6 @@ const V2_BUILTINS_LIB: &str = "libclang_rt.builtins.a";
 // so it has to be the one V2_ASYNCIFY_IMPORTS names.
 const V2_IMPORT_MODULE: &str = "wasix_v2";
 
-// The libraries whose contents are all in v2's libc.a. (libutil is empty too, but
-// projects have libraries of that name.)
-const V2_LIBC_LIBS: &[&str] = &["c", "m", "pthread", "dl", "rt", "crypt", "resolv", "xnet"];
-
 // The C++ runtime, with the names of the GNU one.
 const CXX_RUNTIME_LIBS: &[&str] = &["c++", "c++abi", "unwind", "stdc++", "supc++"];
 
@@ -892,6 +888,36 @@ fn build_relocatable_link_args_v2(state: &State) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
+// The library that a link token names, and how many tokens name it: -l<name>,
+// --library=<name> or either option with the name in the next token, which can also be
+// the archive's file name (-l:lib<name>.a).
+fn named_library<'a>(token: &'a LinkToken, rest: &'a [LinkToken]) -> Option<(&'a str, usize)> {
+    let LinkToken::Flag(flag) = token else {
+        return None;
+    };
+    let (name, length) = if matches!(flag.as_str(), "-l" | "--library") {
+        let name = match rest.first()? {
+            LinkToken::Flag(name) => name.as_str(),
+            LinkToken::Input(name) => name.to_str()?,
+        };
+        (name, 2)
+    } else {
+        let name = flag
+            .strip_prefix("--library=")
+            .or_else(|| flag.strip_prefix("-l"))?;
+        (name, 1)
+    };
+    let name = match name.strip_prefix(':') {
+        Some(file) => archive_library(file)?,
+        None => name,
+    };
+    Some((name, length))
+}
+
+fn archive_library(file_name: &str) -> Option<&str> {
+    file_name.strip_prefix("lib")?.strip_suffix(".a")
+}
+
 // Assemble the clang driver arguments for a v2 link (everything after the tool
 // name). Kept separate from spawning so it can be unit-tested; it only touches
 // the filesystem to check the sysroot has the libraries it links.
@@ -992,10 +1018,11 @@ fn build_link_args_v2(
     // Libraries to leave out, although the user names them. A side module takes libc
     // and the C++ runtime from the main program; a second copy of their state in the
     // module crashes. A dynamic main program gets them whole below, and all of their
-    // symbols would be duplicates.
+    // symbols would be duplicates. (libm, libpthread and others are empty in the
+    // sysroot, and a project may have its own library of such a name.)
     let links_cxx = state.cxx || state.user_settings.include_cpp_symbols;
     let provided = |library: &str| {
-        let libc = V2_LIBC_LIBS.contains(&library);
+        let libc = library == "c";
         let cxx = CXX_RUNTIME_LIBS.contains(&library);
         match kind {
             ModuleKind::SharedLibrary => libc || cxx,
@@ -1003,39 +1030,56 @@ fn build_link_args_v2(
             _ => false,
         }
     };
+    // The same, given by its path.
+    let sysroot_lib_dir = sysroot_path.join(V2_SYSROOT_LIB_DIR);
+    let provided_file = |path: &Path| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .and_then(archive_library)
+            .is_some_and(provided)
+            && path
+                .parent()
+                .and_then(|dir| dir.canonicalize().ok())
+                .is_some_and(|dir| sysroot_lib_dir.canonicalize().is_ok_and(|lib| lib == dir))
+    };
 
     // The user's link tokens, in order. Flags go to wasm-ld verbatim through
     // -Xlinker, which (unlike -Wl,) never splits a flag at commas.
-    let mut tokens = link_args.iter().peekable();
-    while let Some(token) = tokens.next() {
-        // -l<name>, or -l and <name>
-        let library = match (token, tokens.peek()) {
-            (LinkToken::Flag(flag), Some(LinkToken::Flag(name))) if flag == "-l" => Some(name),
-            (LinkToken::Flag(flag), _) => flag.strip_prefix("-l").map(|_| flag),
-            _ => None,
-        };
-        if let Some(library) = library
-            && provided(library.strip_prefix("-l").unwrap_or(library))
-        {
-            if matches!(token, LinkToken::Flag(flag) if flag == "-l") {
-                tokens.next();
+    let mut rest = link_args.as_slice();
+    while let Some((token, following)) = rest.split_first() {
+        rest = following;
+        if let Some((library, length)) = named_library(token, following) {
+            // See build_link_args: the GNU C++ runtime maps to libc++.
+            let gnu_cxx = matches!(library, "stdc++" | "supc++");
+            if gnu_cxx && !provided(library) {
+                args.push(OsString::from("-lc++"));
+                args.push(OsString::from("-lc++abi"));
             }
-            continue;
+            if gnu_cxx || provided(library) {
+                rest = &following[length - 1..];
+                continue;
+            }
         }
         match token {
             LinkToken::Flag(flag) if flag == "-nodefaultlibs" => {}
             LinkToken::Flag(flag) if flag == "-nostartfiles" => {
                 args.push(OsString::from("-nostartfiles"))
             }
-            // See build_link_args: the GNU C++ runtime maps to libc++.
-            LinkToken::Flag(flag) if flag == "-lstdc++" || flag == "-lsupc++" => {
-                args.push(OsString::from("-lc++"));
-                args.push(OsString::from("-lc++abi"));
+            // The driver puts these before the sysroot's directory, so that a project's
+            // own library comes before one of the same name in the sysroot.
+            LinkToken::Flag(flag) if flag == "-L" => {
+                args.push(OsString::from(flag));
+                if let Some((LinkToken::Flag(dir), following)) = rest.split_first() {
+                    args.push(OsString::from(dir));
+                    rest = following;
+                }
             }
+            LinkToken::Flag(flag) if flag.starts_with("-L") => args.push(OsString::from(flag)),
             LinkToken::Flag(flag) => {
                 args.push(OsString::from("-Xlinker"));
                 args.push(OsString::from(flag));
             }
+            LinkToken::Input(input) if provided_file(input) => {}
             LinkToken::Input(input) => args.push(input.clone().into_os_string()),
         }
     }
@@ -2512,7 +2556,6 @@ mod tests {
                 "libfoo.a",
                 "-Xlinker",
                 "--no-whole-archive",
-                "-Xlinker",
                 "-L/libs",
                 "-Xlinker",
                 "-lbar",
@@ -2732,26 +2775,46 @@ mod tests {
     #[test]
     fn test_v2_libraries_of_the_main_program() {
         let sysroot = fake_v2_sysroot(true);
-        let user = "-lfoo -lc -l c -lm -lpthread -ldl -lstdc++ -lc++ -lc++abi -lunwind -lutil";
+        let lib_dir = sysroot.path().join(V2_SYSROOT_LIB_DIR);
+        let user = format!(
+            "-lfoo -lc -l c -Wl,-l,c -Wl,--library=c -Wl,--library,c -l:libc.a -l :libc.a \
+            {lib_dir}/libc.a {lib_dir}/../wasm32-wasixv2/libc++.a -lm -lcrypt -lstdc++ \
+            -Wl,--library=stdc++ -lc++ -lc++abi -lunwind -lc-client -l:libfoo.a own/libc.a",
+            lib_dir = lib_dir.display()
+        );
         let libraries = |first: &[&str], cxx: bool| -> Vec<String> {
             let args: Vec<&str> = first.iter().copied().chain(user.split(' ')).collect();
             rendered_link_args_v2(&compiler_args_state_v2(&args, cxx), sysroot.path())
                 .unwrap()
                 .into_iter()
-                .filter(|a| a.starts_with("-l") || a == "c")
+                .filter(|a| {
+                    a.starts_with("-l")
+                        || a.contains("library")
+                        || a == "c"
+                        || (a.ends_with(".a") && !a.ends_with(V2_BUILTINS_LIB))
+                })
                 .collect()
         };
+        // Everything else stays, also what only looks like libc.
+        let others = [
+            "-lfoo",
+            "-lm",
+            "-lcrypt",
+            "-lc-client",
+            "-l:libfoo.a",
+            "own/libc.a",
+        ];
         // A side module has neither libc nor the C++ runtime.
         for args in [
             &["-shared", "in.o"][..],
             &["-shared", "-nodefaultlibs", "in.o"],
         ] {
-            assert_eq!(libraries(args, true), ["-lfoo", "-lutil"], "{args:?}");
+            assert_eq!(libraries(args, true), others, "{args:?}");
         }
         // A dynamic main program has each once, whole.
         assert_eq!(
             libraries(&["-pie", "in.o"], true),
-            ["-lfoo", "-lutil", "-lc++", "-lc++abi", "-lpthread", "-lc"]
+            [&others[..], &["-lc++", "-lc++abi", "-lpthread", "-lc"]].concat()
         );
         // A static one links on demand, and repeating a library is harmless.
         let mut state = compiler_args_state_v2(&["in.o", "-lc", "-lm"], false);

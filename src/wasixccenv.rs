@@ -417,7 +417,8 @@ The following configuration options are available:
                            disabled by setting this option to `false`. For
                            wasm32-wasixv2 it is disabled by default, as it is
                            for Linux toolchains: the main program and modules
-                           loaded with RTLD_GLOBAL come first. This option is
+                           loaded with RTLD_GLOBAL come first. It does not
+                           affect weak functions there. This option is
                            only relevant for shared libraries.
   GENERATE_SHELL_SCRIPT=<BOOL>
                            Whether to generate shell scripts for running

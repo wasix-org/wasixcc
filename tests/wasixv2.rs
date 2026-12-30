@@ -426,6 +426,32 @@ int greet(void) {
 }
 "#;
 
+/// The sysroot has an empty library of this name.
+#[test]
+fn own_library_comes_before_the_sysroots() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("own.c"), "int own(void) { return 0; }\n").unwrap();
+    std::fs::write(
+        dir.join("main.c"),
+        "int own(void);\nint main(void) { return own(); }\n",
+    )
+    .unwrap();
+    for (name, args) in [
+        ("wasixcc", "-sTARGET=wasm32-wasixv2 -c own.c"),
+        ("wasixar", "-sTARGET=wasm32-wasixv2 rcs libutil.a own.o"),
+        ("wasixcc", "-sTARGET=wasm32-wasixv2 main.c -L. -lutil"),
+        ("wasixcc", "-sTARGET=wasm32-wasixv2 main.c -L . -lutil"),
+    ] {
+        let mut command = tool(dir, name);
+        command.args(args.split(' '));
+        run(command);
+    }
+}
+
 /// Libraries that build systems add must not give a side module a libc of its own, or
 /// a main program a second one. What it defines itself, other modules may replace, as
 /// on Linux.
@@ -447,7 +473,10 @@ fn side_module_symbols_for_wasixv2() {
     for (compiler, args) in [
         ("wasixcc", "-pie main.c -lc -lm -o main.wasm"),
         ("wasix++", "-pie main.c -lstdc++ -lc -o main-cxx.wasm"),
-        ("wasixcc", "-shared side.c -lc -lstdc++ -lm -o side.so"),
+        (
+            "wasixcc",
+            "-shared side.c -lc -l:libc.a -Wl,--library=c -lstdc++ -lm -o side.so",
+        ),
         ("wasixcc", "-sLINK_SYMBOLIC=yes -shared side.c -o own.so"),
     ] {
         let mut command = tool(dir, compiler);
