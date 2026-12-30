@@ -35,7 +35,8 @@ set(CMAKE_LINKER wasixld)
 set(CMAKE_AR wasixar)
 set(CMAKE_RANLIB wasixranlib)
 
-# WASIX v2 has no dynamic linking yet.
+# Build libraries as archives: v2 links dynamically only with its PIC sysroot, which
+# is not the one found above.
 set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
 
 # Don't look in the sysroot for executables to run during the build

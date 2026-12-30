@@ -282,9 +282,8 @@ The following configuration options are available:
                            * wasm32-wasi (default): WASIX v1, using the
                                  wasix-libc sysroots
                            * wasm32-wasixv2: WASIX v2, using the libc2
-                                 sysroot and the 22.x LLVM fork. Native EH/PIC uses an explicitly
-                                 source-built sysroot-wasixv2-ehpic; no asyncify PIC,
-                                 dynamic linking or legacy exceptions.
+                                 sysroots and the 22.x LLVM fork. No legacy
+                                 exceptions.
                                  WASM_EXCEPTIONS=no selects its asyncify
                                  configuration, which programs that fork
                                  need; C++ has no exceptions there.
@@ -307,7 +306,8 @@ The following configuration options are available:
                            For TARGET=wasm32-wasixv2, the sysroot is the
                            'sysroot-wasixv2' subdirectory instead, or
                            'sysroot-wasixv2-asyncify' for
-                           WASM_EXCEPTIONS=no.
+                           WASM_EXCEPTIONS=no, or
+                           'sysroot-wasixv2-ehpic' for PIC.
   LLVM_LOCATION=<PATH>     Set the location of LLVM toolchain which will be
                            invoked without a version suffix. The path must
                            point to the installation directory of the

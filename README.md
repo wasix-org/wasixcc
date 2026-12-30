@@ -277,9 +277,30 @@ asyncify cannot instrument wasm exception handling: code is compiled with
 `-fno-exceptions`, so `throw` and `try` do not compile, and where libc++ would
 throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
 
-These fail with an error instead of producing broken output: `PIC`, dynamic
-linking (`-shared`, `-pie`, `MODULE_KIND=dynamic-main|shared-library`),
-`WASM_EXCEPTIONS=legacy`, `GENERATE_SHELL_SCRIPT` and `-fopenmp`.
+### Dynamic linking (v2)
+
+`-pie` builds a main program that can load side modules with `dlopen`, and
+`-shared` builds a side module. `MODULE_KIND=dynamic-main|shared-library` and
+`PIC=yes` do the same. Both use a third sysroot,
+`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch
+yet; build it with libc2's `wasixv2/build-sysroot.sh --config ehpic`.
+
+A dynamic main program contains the whole libc, and a side module has none of its
+own: it binds, by name, to what the main program exports. These are the symbols
+with default visibility (`--export-dynamic`), so libc's public functions but not
+its private ones.
+
+A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
+side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads
+C++ side modules.
+
+The asyncify configuration has no dynamic linking.
+
+### Not supported (v2)
+
+These fail with an error instead of producing broken output: `PIC` together with
+`WASM_EXCEPTIONS=no`, `WASM_EXCEPTIONS=legacy`, `GENERATE_SHELL_SCRIPT` and
+`-fopenmp`.
 
 ## Integration with build systems
 
@@ -380,23 +401,3 @@ The download stack (`wasixccenv download-*` / `aio-install`) sits behind the
 default-on `download` feature. The WASIX build turns it off — inside the
 Wasmer package, clang and the sysroot come from `wasmer/clang`, so there is
 nothing to download and no reason to link a TLS stack.
-
-### WASIX v2 native dynamic source profile
-
-The source driver accepts native exnref EH/PIC (`-pie`, `-shared`, or `PIC=yes`)
-and selects an explicitly source-built `sysroot-wasixv2-ehpic` sibling. Existing
-downloaded sysroots do not include that profile. Build it separately with libc2's
-`wasixv2/build-sysroot.sh --config ehpic` and a private output directory; this does
-not require changing installed binaries or sysroots.
-
-Dynamic mains export the shared memory/table, symbols and TLS/relocation helpers,
-and own libc; side DSOs omit crt/default libc and resolve against that main. The
-matching runtime must implement live loading and atomic peer publication before
-plugins can execute. This source profile rejects asyncify PIC and does not imply
-RTLD_LAZY, RTLD_NEXT, browser or cross-module fork support.
-
-The current bounded PIC producer proof uses `main(int, char **, char **)`.
-Other C main forms encounter libc's strong archive fallback definitions when the
-whole-libc export profile is used; this is an explicit source-profile limitation.
-Static/default main forms are unchanged. No alternative startup/archive strategy
-is implied by the PIC profile.
