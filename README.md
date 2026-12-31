@@ -126,7 +126,7 @@ summary is provided here for reference:
 | `MODULE_KIND`                   | Module type (static-main, dynamic-main, shared-library, object-file)                           |
 | `WASM_EXCEPTIONS`               | Enable WASM exception handling. (yes, no, legacy, exnref)                                              |
 | `PIC`                           | Enable position-independent code                                                               |
-| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for v1, `-Bsymbolic-non-weak` for v2)            |
+| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for v1, no for v2)                               |
 | `GENERATE_SHELL_SCRIPT`         | Generate a shell script for running the resulting WASM binary as if it was a native executable |
 | `SHELL_SCRIPT_WASMER_ARGS`      | Specify wasmer args for running the WASM binary in the shell script                            |
 | `DISCARD_UNSUPPORTED_FLAGS`     | Some flags that you would use with native tools don't work when targeting WASIX. Discard them. |
@@ -304,52 +304,55 @@ A main program exports, for side modules to bind to by name:
 
 - libc's public symbols, and with `wasix++` those of libc++, libc++abi and libunwind;
 - the type information of its C++ classes;
-- what the side modules on its link command line need. Linking fails if that is hidden, for
-  example a private function of libc;
+- what the side modules on its link command line need, also from archives. If that is hidden,
+  the program does not start and the message names the symbol;
 - **with `-rdynamic`** (or `-Wl,--export-dynamic`), all of its symbols that have default
   visibility.
 
-So as on Linux, link a program with `-rdynamic` if the modules that it opens with
+`wasm-ld` cannot select these itself, so `wasixcc` links such a program twice, except with
+`-rdynamic`.
+
+As on Linux, link a program with `-rdynamic` if the modules that it opens with
 `dlopen` use its own functions or variables. **Python is such a program: without
 `-rdynamic` no extension module loads**, because they all use Python's C API. Its build
 does not pass the flag for unknown platforms (`LINKFORSHARED` is empty).
 
 If a side module and other modules define the same symbol, the side module uses its own
-one, so that a plugin and the program can contain different versions of one library, for
-example of OpenSSL. This is the default of v1 too. Two kinds of symbols are shared:
+one. So a plugin and the program, or two plugins, can contain different versions of one
+library, for example of OpenSSL. The host decides this when it loads the module; v1
+modules do it with `-Bsymbolic`. C++ data that has to be one object in the whole program is
+shared:
 
-- Weak symbols, which C++ inline functions, templates and type information are. The
-  main program's definition is used if it exports one, then that of modules loaded with
-  `RTLD_GLOBAL`, then the module's own. A C++ class that the main program and a side
-  module define is therefore one type, and exceptions of it are caught by type.
-- The names of libc and the C++ runtime, for which the main program's definition is used.
+- type information, so that a class is one type in all modules: exceptions of it are
+  caught by type, and `dynamic_cast` works;
+- `static` variables in inline functions;
+- inline variables and static members of templates that are initialised at run time.
 
-**A side module must not contain a copy of libc in any form, nor define functions of libc
-or the C++ runtime itself, such as `malloc` or `operator new`.** Calls go to the main
-program's, except where the compiler has inlined the module's own: with `-O2` within a
-file, and with `-flto` within the whole module. As on Linux with Clang, memory of one
-allocator then reaches the other, and the program crashes. `wasixcc` therefore refuses to
-link a side module that defines `malloc`, `free`, `calloc`, `realloc`, `aligned_alloc`,
-`memalign` or `posix_memalign`, and warns about `operator new` and `delete`. Give the
-allocator other names. If no other module and no function of libc sees its memory, it can
-also be static or hidden.
+These come from the main program if it exports them, then from modules loaded with
+`RTLD_GLOBAL`, then from the module that is opened and its libraries.
 
 Differences from Linux:
 
-- A side module on the main program's link command line also uses its own symbols. On
-  Linux, it uses the main program's, as every side module does with `-rdynamic`.
+- Inline variables and static members of templates that are initialised at compile time,
+  such as `inline int count = 0;`, are not shared. Each module has its own. A `static`
+  variable in an inline function is shared.
+- A program linked with `-rdynamic` does not replace functions and variables that a side
+  module defines itself, also not weak ones.
 - Two modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not share a C++ class
   that the main program lacks: an exception of it from the other module only reaches
   `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name.
 
-These are the linker options `-Bsymbolic-non-weak` and `--export-dynamic-symbol-list`,
-the latter with the names in the sysroot's archives. `LINK_SYMBOLIC=yes` links side
-modules with `-Bsymbolic` instead, so that weak variables and type information are their
-own as well, and `LINK_SYMBOLIC=no` with neither, so that other modules' symbols come
-first, except for direct calls. `-Wl,-Bsymbolic-functions` only has an effect with
-`LINK_SYMBOLIC=no`, as functions are bound otherwise. `-fvisibility=hidden` keeps all
-symbols of a side module to itself except for those that are marked. A class that is
-hidden or linked with `-Bsymbolic` is not the same type as the main program's.
+**A side module should not contain a copy of libc, or functions of it such as `malloc`.** It
+loads, but that is not supported: the module uses its own copy, with its own heap,
+streams, `errno` and threads. The program crashes if one allocator frees the other's memory, for
+example a string from `strdup`. `wasixcc` warns if a side module defines `malloc`,
+`free`, `calloc`, `realloc`, `aligned_alloc`, `memalign`, `posix_memalign`, or `operator new`
+or `delete`. An allocator that is static, hidden or has other names is fine if no other
+module and no function of libc frees its memory.
+
+`LINK_SYMBOLIC=yes` links a side module with `-Bsymbolic`. It then shares no C++ data,
+and exceptions between it and other modules are not caught by type.
+`-fvisibility=hidden` does the same for the symbols of the files compiled with it.
 
 A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
 side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads

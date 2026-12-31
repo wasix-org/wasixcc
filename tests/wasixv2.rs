@@ -422,7 +422,7 @@ __attribute__((weak)) int weak_state;
 __attribute__((weak)) int weak_helper(void) { return weak_state; }
 /* A name that libc has too. */
 int getopt(int argc, char *const argv[], const char *options) { return 0; }
-/* A name that libc has as well, but only as a fallback. */
+/* Another one, but libc has it only as a fallback. */
 int main(int argc, char **argv) { return argc; }
 
 int greet(void) {
@@ -476,8 +476,7 @@ fn own_library_comes_before_the_sysroots() {
 }
 
 /// Libraries that build systems add must not give a side module a libc of its own, or
-/// a main program a second one. It uses what it defines itself, unless that is weak or
-/// has the name of something in libc.
+/// a main program a second one. The host decides about the symbols that it defines itself.
 #[test]
 fn side_module_symbols_for_wasixv2() {
     if !toolchain_available() {
@@ -503,10 +502,6 @@ fn side_module_symbols_for_wasixv2() {
             -Wl,-u,public_helper -o side.so",
         ),
         ("wasixcc", "-sLINK_SYMBOLIC=yes -shared side.c -o own.so"),
-        (
-            "wasixcc",
-            "-sLINK_SYMBOLIC=no -shared side.c -o replaceable.so",
-        ),
     ] {
         let mut command = tool(dir, compiler);
         command.env("WASIXCC_SYSROOT", &sysroot);
@@ -531,28 +526,16 @@ fn side_module_symbols_for_wasixv2() {
         own
     };
     let pair = |module: &str, name: &str| (module.to_owned(), name.to_owned());
-    // The function is looked up for calls and for its address.
-    let libc = pair("env", "getopt");
-    let weak = [
-        pair("GOT.mem", "weak_state"),
-        pair("env", "getopt"),
-        pair("env", "weak_helper"),
-    ];
-    assert_eq!(own_symbols("side.so"), weak);
     assert_eq!(
-        own_symbols("own.so"),
-        [libc.clone(), pair("env", "weak_helper")]
-    );
-    assert_eq!(
-        own_symbols("replaceable.so"),
+        own_symbols("side.so"),
         [
             pair("GOT.func", "public_helper"),
             pair("GOT.mem", "state"),
             pair("GOT.mem", "weak_state"),
-            libc,
             pair("env", "weak_helper"),
         ]
     );
+    assert_eq!(own_symbols("own.so"), [pair("env", "weak_helper")]);
 
     // The main programs export libc, and more only for -rdynamic.
     for (main, cxx, all) in [
@@ -578,10 +561,9 @@ fn side_module_symbols_for_wasixv2() {
     }
 }
 
-/// A side module that would allocate memory with its own malloc after inlining, and a
-/// linked side module that uses something hidden, fail to link.
+/// A side module with an allocator of its own works in part, so it is only worth a warning.
 #[test]
-fn refused_side_modules_for_wasixv2() {
+fn own_allocators_in_side_modules_for_wasixv2() {
     if !toolchain_available() {
         return;
     }
@@ -594,85 +576,117 @@ fn refused_side_modules_for_wasixv2() {
     let dir = dir.path();
     std::fs::write(dir.join("malloc.c"), OWN_ALLOCATOR).unwrap();
     std::fs::write(
-        dir.join("private.c"),
-        "void *__libc_malloc(unsigned long);\nvoid *use(void) { return __libc_malloc(1); }\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
-    let error = |args: &str| -> Option<String> {
-        let mut command = tool(dir, "wasixcc");
-        command.env("WASIXCC_SYSROOT", &sysroot);
-        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
-        let output = command.output().unwrap();
-        (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned())
-    };
-
-    for options in ["-O0", "-O2", "-O2 -flto"] {
-        let refused = error(&format!("-shared {options} malloc.c -o malloc.so")).unwrap();
-        assert!(
-            refused.contains("malloc.so defines malloc, free itself"),
-            "{refused}"
-        );
-        assert!(!dir.join("malloc.so").exists());
-        // `visible.so` stays as it was, whatever it is.
-        std::fs::write(dir.join("visible.so"), "old").unwrap();
-        assert!(error(&format!("-shared {options} malloc.c -o visible.so")).is_some());
-        assert_eq!(std::fs::read(dir.join("visible.so")).unwrap(), b"old");
-        for private in [
-            "-DATTRIBUTE=static",
-            "-DATTRIBUTE=__attribute__((visibility(\"hidden\")))",
-        ] {
-            let args = format!("-shared {options} {private} malloc.c -o malloc.so");
-            assert_eq!(error(&args), None);
-            std::fs::remove_file(dir.join("malloc.so")).unwrap();
-        }
-    }
-
-    assert_eq!(error("-shared private.c -o private.so"), None);
-
-    // The output path can be a device, as in tests of build systems, or a link. This
-    // one is a link to /dev/null: were it deleted, only the link would be gone.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{FileTypeExt, symlink};
-        let null = dir.join("null");
-        symlink("/dev/null", &null).unwrap();
-        assert_eq!(error("-shared private.c -o null"), None);
-        assert!(error("-shared malloc.c -o null").is_some());
-        assert!(null.is_symlink());
-        assert!(null.metadata().unwrap().file_type().is_char_device());
-
-        let link = dir.join("link.so");
-        std::fs::write(dir.join("target"), "old").unwrap();
-        symlink("target", &link).unwrap();
-        assert!(error("-shared malloc.c -o link.so").is_some());
-        assert!(link.is_symlink());
-        assert_eq!(std::fs::read(dir.join("target")).unwrap(), b"old");
-        assert_eq!(error("-shared private.c -o link.so"), None);
-        assert_eq!(&std::fs::read(&link).unwrap()[..4], b"\0asm");
-    }
-
-    // An operator new of its own is only worth a warning.
-    std::fs::write(
         dir.join("new.cc"),
         "void *operator new(decltype(sizeof 0)) { static char heap[64]; return heap; }\n",
     )
     .unwrap();
-    for (source, warned) in [("new.cc", true), ("private.c", false)] {
+    let build = |args: &str| -> String {
         let mut command = tool(dir, "wasixcc");
         command.env("WASIXCC_SYSROOT", &sysroot);
-        command.args(["-sTARGET=wasm32-wasixv2", "-shared", source, "-o", "new.so"]);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
         let output = command.output().unwrap();
-        assert!(output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(stderr.contains("defines operator new"), warned, "{stderr}");
-    }
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
 
-    let refused = error("-pie main.c private.so -o main.wasm").unwrap();
-    assert!(
-        refused.contains("non-exported symbol '__libc_malloc'"),
-        "{refused}"
-    );
+    for options in ["-O0", "-O2", "-O2 -flto"] {
+        let warning = build(&format!("-shared {options} malloc.c -o malloc.so"));
+        assert!(
+            warning.contains("warning: the side module malloc.so defines free, malloc itself"),
+            "{warning}"
+        );
+        assert_eq!(
+            &std::fs::read(dir.join("malloc.so")).unwrap()[..4],
+            b"\0asm"
+        );
+        for private in [
+            "-DATTRIBUTE=static",
+            "-DATTRIBUTE=__attribute__((visibility(\"hidden\")))",
+        ] {
+            let quiet = build(&format!(
+                "-shared {options} {private} malloc.c -o private.so"
+            ));
+            assert!(!quiet.contains("itself"), "{quiet}");
+        }
+    }
+    let warning = build("-shared new.cc -o new.so");
+    assert!(warning.contains("new.so defines operator new"), "{warning}");
+    // The output can be a device.
+    #[cfg(unix)]
+    build("-shared malloc.c -o /dev/null");
+}
+
+/// A main program exports what the side modules that it is linked against need, also from an
+/// archive, but not what is hidden, such as libc's private functions.
+#[test]
+fn exports_for_linked_side_modules_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
+    if !sysroot.exists() {
+        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    for (name, contents) in [
+        (
+            "side.c",
+            "int in_main(void); int in_archive(void); int hidden(void); extern int data; \
+             void *__libc_malloc(unsigned long); int in_side(void) { return 1; } \
+             int side(void) { return in_main() + in_archive() + hidden() + data + \
+             (__libc_malloc(1) != 0); }",
+        ),
+        (
+            "archive.c",
+            "int in_archive(void) { return 1; } int beside_it(void) { return 1; }",
+        ),
+        (
+            "main.c",
+            "int side(void); int in_main(void) { return 1; } int data; int unused(void) \
+             { return 1; } __attribute__((visibility(\"hidden\"))) int hidden(void) \
+             { return 1; } int main(void) { return side() + hidden(); }",
+        ),
+    ] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    for (name, args) in [
+        ("wasixcc", "-shared side.c -o libside.so"),
+        ("wasixcc", "-fPIC -c archive.c"),
+        ("wasixar", "rcs libarchive.a archive.o"),
+        ("wasixcc", "-pie main.c -L. -lside -larchive -o main.wasm"),
+        (
+            "wasixcc",
+            "-pie -O2 -flto main.c -L. -lside -larchive -o lto.wasm",
+        ),
+    ] {
+        let mut command = tool(dir, name);
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
+        run(command);
+    }
+    for file in ["main.wasm", "lto.wasm"] {
+        let exports = exports(&std::fs::read(dir.join(file)).unwrap());
+        for (name, exported) in [
+            ("in_main", true),
+            ("data", true),
+            ("in_archive", true),
+            ("malloc", true),
+            ("beside_it", false),
+            ("unused", false),
+            ("hidden", false),
+            ("in_side", false),
+            ("__libc_malloc", false),
+        ] {
+            assert_eq!(
+                exports.iter().any(|export| export == name),
+                exported,
+                "{file}: {name}"
+            );
+        }
+    }
 }
 
 /// LTO compiles in the linker, and `-r` runs another linker command: both have to

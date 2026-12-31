@@ -414,12 +414,11 @@ The following configuration options are available:
                            similarly named symbols from other modules from
                            overriding the module's local symbols. This is
                            enabled by default for wasm32-wasi, but can be
-                           disabled by setting this option to `false`. For
-                           wasm32-wasixv2 the default is `-Bsymbolic-non-weak`,
-                           which leaves out weak symbols such as C++ inline
-                           functions and type information, and `false` turns
-                           that off. This option is only relevant for shared
-                           libraries.
+                           disabled by setting this option to `false`. It is
+                           disabled by default for wasm32-wasixv2, whose host
+                           does the same, except for data that C++ modules
+                           have to share. This option is only relevant for
+                           shared libraries.
   GENERATE_SHELL_SCRIPT=<BOOL>
                            Whether to generate shell scripts for running
                            the resulting binary like a normal native program.

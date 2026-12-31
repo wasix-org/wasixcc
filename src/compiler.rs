@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     io::Write,
     path::{Path, PathBuf},
@@ -78,8 +78,7 @@ const CXX_RUNTIME_LIBS: &[&str] = &["c++", "c++abi", "unwind", "stdc++", "supc++
 const V2_RUNTIME_ARCHIVES: &[&str] = &["libc.a", "libc++.a", "libc++abi.a", "libunwind.a"];
 
 // What these archives define although it is not theirs to share: every module has its
-// own. A main program does not export these names, and a side module that defines one
-// uses it.
+// own. A main program does not export these names.
 const V2_MODULE_SYMBOLS: &[&str] = &[
     // libc has fallbacks for the forms of main, and for the hooks before and after it.
     "__main_argc_argv",
@@ -96,9 +95,8 @@ const V2_MODULE_SYMBOLS: &[&str] = &[
     "logUnwinding",
 ];
 
-// The functions of libc that a side module may not define itself. The module would use
-// the main program's, but the compiler inlines calls within a file, and with LTO within
-// the module. Memory from one allocator then reaches the other.
+// The functions of libc that a side module should not define itself: it would use its own,
+// but memory that one allocator hands out can reach the other's `free`.
 const V2_ALLOCATOR_SYMBOLS: &[&str] = &[
     "malloc",
     "calloc",
@@ -584,6 +582,9 @@ fn build_compile_args_v2(state: &State, sysroot_path: &Path) -> Vec<OsString> {
                 "-fPIC",
                 "-ftls-model=global-dynamic",
                 "-fvisibility=default",
+                // Modules have a virtual table each for one class. Clang tells final classes
+                // by the address of theirs otherwise, so a dynamic_cast between modules fails.
+                "-fno-assume-unique-vtables",
             ]
             .map(OsString::from),
         );
@@ -800,6 +801,23 @@ fn check_v2_supported(user_settings: &UserSettings, build_settings: &BuildSettin
     Ok(())
 }
 
+// Where the libraries begin among the link tokens. wasm-ld leaves out an inline function or
+// another weak definition of an object if a shared library before it has one too. The module
+// would then depend on that library's copy.
+fn first_library(link_args: &[LinkToken]) -> usize {
+    link_args
+        .iter()
+        .position(|token| match token {
+            LinkToken::Flag(flag) => {
+                flag.starts_with("-l") || flag == "--library" || flag.starts_with("--library=")
+            }
+            LinkToken::Input(input) => input
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".so")),
+        })
+        .unwrap_or(link_args.len())
+}
+
 fn compile_inputs(state: &mut State) -> Result<()> {
     let compiler_path = state
         .user_settings
@@ -834,7 +852,13 @@ fn compile_inputs(state: &mut State) -> Result<()> {
             command.arg("-o").arg(&output_path);
             // Compiled objects follow the user link tokens, matching the prior
             // behaviour where they were appended after user inputs.
-            state.args.link_args.push(LinkToken::Input(output_path));
+            let link_args = &mut state.args.link_args;
+            let position = if state.user_settings.target.is_v2() {
+                first_library(link_args)
+            } else {
+                link_args.len()
+            };
+            link_args.insert(position, LinkToken::Input(output_path));
 
             run_command(command)?;
         }
@@ -885,148 +909,319 @@ fn link_inputs_v2(state: &State) -> Result<()> {
     let linker_path = state.user_settings.llvm_location.get_tool_path("wasm-ld");
     let sysroot_path = state.user_settings.ensure_sysroot_location()?;
 
-    let runtime_symbols = if state.user_settings.module_kind().requires_pic() {
-        Some(v2_runtime_symbol_list(&sysroot_path)?)
+    let kind = state.user_settings.module_kind();
+    let export_args = if matches!(kind, ModuleKind::DynamicMain) {
+        main_export_args_v2(state, &sysroot_path, &driver_path, &linker_path)?
     } else {
-        None
+        MainExportArgs::default()
     };
+
     let output = output_path(state)?;
-    let link = |output: &Path| {
-        let mut command = Command::new(&driver_path);
-        command.args(build_link_args_v2(
-            state,
-            &sysroot_path,
-            &linker_path,
-            runtime_symbols.as_ref().map(|file| file.path()),
-            output,
-        )?);
-        run_command(command)
-    };
-    // `-` is the standard output.
-    if !matches!(state.user_settings.module_kind(), ModuleKind::SharedLibrary)
-        || output == Path::new("-")
-    {
-        return link(&output);
-    }
+    let mut command = Command::new(&driver_path);
+    command.args(build_link_args_v2(
+        state,
+        &sysroot_path,
+        &linker_path,
+        &export_args.args,
+        &output,
+    )?);
+    run_command(command)?;
 
-    // A side module is checked before anything touches the output path. The linker puts
-    // the file name into the module, so it stays the same.
-    let temp_dir = tempfile::TempDir::new().context("Failed to create temporary directory")?;
-    let file_name = output
-        .file_name()
-        .with_context(|| format!("{} is not a file name", output.display()))?;
-    let linked = temp_dir.path().join(file_name);
-    link(&linked)?;
-    check_allocator_v2(&linked, &output)?;
-    install_output(&linked, &output)
-        .with_context(|| format!("Could not write {}", output.display()))
-}
-
-// Put a finished file at an output path as the linker does: replace a regular file with
-// a new one, and write to anything else, such as /dev/null.
-fn install_output(file: &Path, output: &Path) -> Result<()> {
-    if std::fs::metadata(output).is_ok_and(|metadata| !metadata.is_file()) {
-        std::fs::write(output, std::fs::read(file)?)?;
-        return Ok(());
+    if matches!(kind, ModuleKind::SharedLibrary) {
+        warn_about_own_allocator_v2(&output);
     }
-    let dir = match output.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let new = tempfile::NamedTempFile::new_in(dir)?;
-    std::fs::copy(file, new.path())?;
-    new.persist(output)?;
     Ok(())
 }
 
-// Refuse a side module with an allocator of its own under libc's names, and warn about
-// one under C++'s. The names are on the list of runtime symbols, so the linker exports
-// them unless they are hidden. `output` is the path to name in messages.
-fn check_allocator_v2(path: &Path, output: &Path) -> Result<()> {
-    let module =
-        std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let exports = module_exports(&module)
-        .with_context(|| format!("{} is not a WebAssembly module", output.display()))?;
-    let own: Vec<&str> = V2_ALLOCATOR_SYMBOLS
+// Linker arguments, and the file that they name.
+#[derive(Default)]
+struct MainExportArgs {
+    args: Vec<OsString>,
+    _file: Option<tempfile::NamedTempFile>,
+}
+
+// The arguments that make a main program export what side modules use from it by name.
+// This is an ABI. As on Linux it is what the libraries that the program is linked against
+// need, or everything with default visibility for a -rdynamic. In addition, side modules
+// get from it libc and the C++ runtime, and the type information that makes a C++ class one
+// type in the program and in side modules.
+//
+// wasm-ld takes only single names, and would export hidden symbols for them too. So a first
+// link finds out what there is with default visibility.
+fn main_export_args_v2(
+    state: &State,
+    sysroot_path: &Path,
+    driver_path: &Path,
+    linker_path: &Path,
+) -> Result<MainExportArgs> {
+    if exports_everything(&state.args.link_args) {
+        return Ok(MainExportArgs {
+            args: vec!["-Xlinker".into(), "--export-dynamic".into()],
+            _file: None,
+        });
+    }
+
+    let temp_dir = tempfile::TempDir::new().context("Failed to create temporary directory")?;
+    let output = temp_dir.path().join("main.wasm");
+    // Links with everything exported, and with `undefined` so that archives are searched for
+    // it. Returns the exports and what the linked side modules import.
+    let link_once = |undefined: &[String]| -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let mut args: Vec<OsString> = Vec::new();
+        for flag in [
+            "--export-dynamic",
+            // The real link reports what is missing, if anything uses it.
+            "--unresolved-symbols=ignore-all",
+            // Names the files, unlike --trace also shared libraries.
+            "--verbose",
+            "--strip-all",
+            "--lto-O0",
+        ] {
+            args.extend(["-Xlinker".into(), flag.into()]);
+        }
+        for name in undefined {
+            args.extend(["-Xlinker".into(), format!("--undefined={name}").into()]);
+        }
+        let mut command = Command::new(driver_path);
+        command.args(build_link_args_v2(
+            state,
+            sysroot_path,
+            linker_path,
+            &args,
+            &output,
+        )?);
+        tracing::info!("Executing build command: {command:?}");
+        let result = command
+            .output()
+            .with_context(|| format!("Failed to run {}", driver_path.display()))?;
+        let log = String::from_utf8_lossy(&result.stderr);
+        if !result.status.success() {
+            for line in log.lines().filter(|line| {
+                let message = line.strip_prefix("wasm-ld: ");
+                message.is_none_or(|m| m.starts_with("error:") || m.starts_with("warning:"))
+            }) {
+                eprintln!("{line}");
+            }
+            bail!("Linking failed with {}", result.status);
+        }
+
+        let module = std::fs::read(&output)
+            .with_context(|| format!("Could not read {}", output.display()))?;
+        let exports = module_exports(&module).context("The linker wrote a malformed module")?;
+        let side_modules: Vec<Vec<u8>> = log
+            .lines()
+            .filter_map(|line| line.split_once(": Loading: "))
+            .filter_map(|(_, input)| std::fs::read(input).ok())
+            .filter(|input| is_side_module(input))
+            .collect();
+        let mut needed = BTreeSet::new();
+        let mut provided = BTreeSet::new();
+        for module in &side_modules {
+            let malformed = "A linked side module is malformed";
+            needed.extend(module_symbol_imports(module).context(malformed)?);
+            provided.extend(module_exports(module).context(malformed)?);
+        }
+        let owned = |names: &BTreeSet<&str>| names.iter().map(|name| name.to_string()).collect();
+        Ok((owned(&exports), owned(&(&needed - &provided))))
+    };
+
+    let (mut exports, needed) = link_once(&[])?;
+    let missing: Vec<String> = needed.difference(&exports).cloned().collect();
+    if !missing.is_empty() {
+        exports = link_once(&missing)?.0;
+    }
+
+    let runtime = v2_runtime_symbols(sysroot_path)?;
+    let mut file = tempfile::NamedTempFile::new().context("Failed to create temporary file")?;
+    let mut list = String::new();
+    for name in &exports {
+        if missing.contains(name) {
+            list.push_str(&format!("--undefined={name}\n"));
+        }
+        if runtime.contains(name)
+            || needed.contains(name)
+            || name.starts_with("_ZTI")
+            || name.starts_with("_ZTS")
+        {
+            list.push_str(&format!("--export-if-defined={name}\n"));
+        }
+    }
+    file.write_all(list.as_bytes())
+        .context("Failed to write temporary file")?;
+    // The driver would read the file itself without the -Wl.
+    let mut arg = OsString::from("-Wl,@");
+    arg.push(file.path());
+    Ok(MainExportArgs {
+        args: vec![arg],
+        _file: Some(file),
+    })
+}
+
+fn exports_everything(link_args: &[LinkToken]) -> bool {
+    link_args.iter().any(|token| {
+        matches!(token, LinkToken::Flag(flag) if matches!(
+            flag.as_str(),
+            "-rdynamic" | "-E" | "-export-dynamic" | "--export-dynamic" | "-export-all" | "--export-all"
+        ))
+    })
+}
+
+// Warn about a side module with an allocator of its own. It works as long as each piece of
+// memory stays with one allocator.
+fn warn_about_own_allocator_v2(output: &Path) {
+    // The output can be something else than a file, such as /dev/null.
+    let Ok(module) = std::fs::read(output) else {
+        return;
+    };
+    let exports = module_exports(&module).unwrap_or_default();
+    let own = exports
         .iter()
+        .filter(|name| V2_ALLOCATOR_SYMBOLS.contains(name))
         .copied()
-        .filter(|name| exports.contains(name))
-        .collect();
+        .collect::<Vec<_>>();
     if !own.is_empty() {
-        bail!(
-            "The side module {} defines {} itself, but has to use the main program's: memory \
-            that one of them allocates and the other frees crashes. Remove or rename the \
-            module's own. If no other module or libc function ever sees its memory, it can \
-            also be static or hidden",
+        eprintln!(
+            "warning: the side module {} defines {} itself. The program crashes if memory from \
+            it is freed by libc or another module, or the other way round",
             output.display(),
             own.join(", ")
         );
     }
-    // Only a warning, as a module may contain a copy of libc++, which has them too.
     if exports.iter().any(|name| {
         V2_OPERATOR_NEW_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
     }) {
         eprintln!(
-            "warning: the side module {} defines operator new or delete itself, but has to use \
-            the main program's. It can crash where the compiler has inlined its own",
+            "warning: the side module {} defines operator new or delete itself. The program \
+            crashes if they do not use malloc and free, and memory from them is freed by the C++ \
+            library or another module, or the other way round",
             output.display()
         );
     }
-    Ok(())
 }
 
-// The names that a WebAssembly module exports, or None if it is malformed.
-fn module_exports(module: &[u8]) -> Option<Vec<&str>> {
-    const EXPORT_SECTION: u8 = 7;
+// Reads the parts of a WebAssembly module that wasixcc needs.
+struct WasmReader<'a>(&'a [u8]);
 
-    fn number(bytes: &mut &[u8]) -> Option<usize> {
-        let (mut value, mut shift) = (0u64, 0);
+impl<'a> WasmReader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        let (byte, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(*byte)
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        let (mut value, mut shift) = (0, 0);
         loop {
-            let (byte, rest) = bytes.split_first()?;
-            *bytes = rest;
+            let byte = self.byte()?;
             value |= u64::from(byte & 0x7f) << shift;
             shift += 7;
             if byte & 0x80 == 0 {
-                return value.try_into().ok();
+                return Some(value);
             }
-            if shift > 28 {
+            if shift > 63 {
                 return None;
             }
         }
     }
-    fn block<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
-        let size = number(bytes)?;
-        let (block, rest) = bytes.split_at_checked(size)?;
-        *bytes = rest;
+
+    // Bytes that follow their length.
+    fn block(&mut self) -> Option<&'a [u8]> {
+        let size = self.number()?.try_into().ok()?;
+        let (block, rest) = self.0.split_at_checked(size)?;
+        self.0 = rest;
         Some(block)
     }
 
-    let mut sections = module.strip_prefix(b"\0asm\x01\0\0\0")?;
-    while let Some((id, rest)) = sections.split_first() {
-        sections = rest;
-        let mut section = block(&mut sections)?;
-        if *id == EXPORT_SECTION {
-            return (0..number(&mut section)?)
-                .map(|_| {
-                    let name = block(&mut section)?;
-                    // The kind is one byte, the index a number.
-                    section = section.get(1..)?;
-                    number(&mut section)?;
-                    std::str::from_utf8(name).ok()
-                })
-                .collect();
-        }
+    fn name(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.block()?).ok()
     }
-    Some(Vec::new())
+
+    fn limits(&mut self) -> Option<()> {
+        let flags = self.byte()?;
+        self.number()?;
+        if flags & 1 != 0 {
+            self.number()?;
+        }
+        Some(())
+    }
 }
 
-// Write a --export-dynamic-symbol-list of the names that libc and the C++ runtime
-// define. Reading them from the sysroot's archives keeps the list and the sysroot
-// in step.
-fn v2_runtime_symbol_list(sysroot_path: &Path) -> Result<tempfile::NamedTempFile> {
-    let mut list = String::from("{\n");
+// The contents of a module's first section of a kind, empty if it has none.
+fn module_section(module: &[u8], kind: u8) -> Option<WasmReader<'_>> {
+    let mut sections = WasmReader(module.strip_prefix(b"\0asm\x01\0\0\0")?);
+    while !sections.0.is_empty() {
+        let id = sections.byte()?;
+        let section = sections.block()?;
+        if id == kind {
+            return Some(WasmReader(section));
+        }
+    }
+    Some(WasmReader(&[0]))
+}
+
+// Side modules begin with a custom section of this name.
+fn is_side_module(module: &[u8]) -> bool {
+    module.starts_with(b"\0asm\x01\0\0\0\0")
+        && module_section(module, 0).and_then(|mut section| section.name()) == Some("dylink.0")
+}
+
+// The names that a WebAssembly module exports, or None if it is malformed.
+fn module_exports(module: &[u8]) -> Option<BTreeSet<&str>> {
+    let mut section = module_section(module, 7)?;
+    (0..section.number()?)
+        .map(|_| {
+            let name = section.name()?;
+            let _kind = section.byte()?;
+            let _index = section.number()?;
+            Some(name)
+        })
+        .collect()
+}
+
+// The symbols that a side module takes from other modules or itself, or None if it is
+// malformed.
+fn module_symbol_imports(module: &[u8]) -> Option<BTreeSet<&str>> {
+    let mut section = module_section(module, 2)?;
+    let mut symbols = BTreeSet::new();
+    for _ in 0..section.number()? {
+        let (namespace, name) = (section.name()?, section.name()?);
+        let kind = section.byte()?;
+        match kind {
+            // A function.
+            0 => {
+                section.number()?;
+            }
+            // A table, with the type of its elements.
+            1 => {
+                section.byte()?;
+                section.limits()?;
+            }
+            // A memory.
+            2 => section.limits()?,
+            // A global, with its type and whether it is mutable.
+            3 => {
+                section.byte()?;
+                section.byte()?;
+            }
+            // An exception tag.
+            4 => {
+                section.byte()?;
+                section.number()?;
+            }
+            _ => return None,
+        }
+        if matches!((namespace, kind), ("env", 0) | ("GOT.func" | "GOT.mem", 3)) {
+            symbols.insert(name);
+        }
+    }
+    Some(symbols)
+}
+
+// The names that libc and the C++ runtime define. Reading them from the sysroot's archives
+// keeps them and the sysroot in step. Hidden ones are among them.
+fn v2_runtime_symbols(sysroot_path: &Path) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
     for name in V2_RUNTIME_ARCHIVES {
         let path = sysroot_path.join(V2_SYSROOT_LIB_DIR).join(name);
         let archive = match std::fs::read(&path) {
@@ -1039,17 +1234,13 @@ fn v2_runtime_symbol_list(sysroot_path: &Path) -> Result<tempfile::NamedTempFile
         };
         let symbols = archive_symbols(&archive)
             .with_context(|| format!("{} has no symbol index", path.display()))?;
-        for symbol in symbols.filter(|symbol| !V2_MODULE_SYMBOLS.contains(symbol)) {
-            list.push_str(symbol);
-            list.push_str(";\n");
-        }
+        names.extend(
+            symbols
+                .filter(|symbol| !V2_MODULE_SYMBOLS.contains(symbol))
+                .map(str::to_owned),
+        );
     }
-    list.push_str("};\n");
-
-    let mut file = tempfile::NamedTempFile::new().context("Failed to create temporary file")?;
-    file.write_all(list.as_bytes())
-        .context("Failed to write temporary file")?;
-    Ok(file)
+    Ok(names)
 }
 
 // The symbols that an archive defines, from its index: the first member, called `/`,
@@ -1137,13 +1328,13 @@ fn archive_library(file_name: &str) -> Option<&str> {
 
 // Assemble the clang driver arguments for a v2 link (everything after the tool
 // name). Kept separate from spawning so it can be unit-tested; it only touches
-// the filesystem to check the sysroot has the libraries it links. `runtime_symbols`
-// is the file from v2_runtime_symbol_list, for a link that is PIC.
+// the filesystem to check the sysroot has the libraries it links. `export_args` are
+// those of main_export_args_v2 for a main program that is PIC.
 fn build_link_args_v2(
     state: &State,
     sysroot_path: &Path,
     linker_path: &Path,
-    runtime_symbols: Option<&Path>,
+    export_args: &[OsString],
     output: &Path,
 ) -> Result<Vec<OsString>> {
     let link_args = &state.args.link_args;
@@ -1185,17 +1376,9 @@ fn build_link_args_v2(
             "--export-if-defined=__wasm_apply_tls_relocs",
         ];
         if matches!(kind, ModuleKind::DynamicMain) {
-            // What a main exports is an ABI: side modules bind to it by name. As
-            // on Linux, it is only what the libraries that it is linked against
-            // need (the linker sees to that), unless there is a -rdynamic. In
-            // addition, side modules get from it libc and the C++ runtime (the
-            // list below), and the type information that makes a C++ class one
-            // type in the program and in side modules. The linker's own symbols
-            // are private, so they are listed.
+            // The linker's own symbols are private, so they are listed.
             flags.extend([
                 "-pie",
-                "--export-dynamic-symbol=_ZTI*",
-                "--export-dynamic-symbol=_ZTS*",
                 "--export-memory",
                 "--export-if-defined=__indirect_function_table",
                 "--export-if-defined=__c_longjmp",
@@ -1208,25 +1391,15 @@ fn build_link_args_v2(
                 "--no-entry",
                 "--unresolved-symbols=import-dynamic",
             ]);
-            // A side module uses its own symbols, whatever other modules define:
-            // two of them may contain different versions of one library. Two kinds
-            // are left to the dynamic linker. Weak ones, so that inline functions
-            // and C++ type information are the same everywhere (-Bsymbolic, which
-            // v1 uses, binds these too). And those of libc and the C++ runtime,
-            // for the case that a copy of them gets into the module nevertheless.
-            match state.user_settings.link_symbolic {
-                None => flags.push("-Bsymbolic-non-weak"),
-                Some(true) => flags.push("-Bsymbolic"),
-                Some(false) => {}
+            // The host decides which definition a side module uses if other modules have
+            // one too: mostly its own, but C++ needs some data to be the same everywhere.
+            // -Bsymbolic, the default for v1, would bind that too.
+            if state.user_settings.link_symbolic == Some(true) {
+                flags.push("-Bsymbolic");
             }
         }
         for flag in flags {
             args.extend([OsString::from("-Xlinker"), OsString::from(flag)]);
-        }
-        if let Some(list) = runtime_symbols {
-            let mut flag = OsString::from("--export-dynamic-symbol-list=");
-            flag.push(list);
-            args.extend([OsString::from("-Xlinker"), flag]);
         }
     }
 
@@ -1300,13 +1473,8 @@ fn build_link_args_v2(
             LinkToken::Flag(flag) if flag == "-nostartfiles" => {
                 args.push(OsString::from("-nostartfiles"))
             }
-            // The driver does not pass it on for WebAssembly. It is about what side
-            // modules can use, so it means nothing for a static program.
-            LinkToken::Flag(flag) if flag == "-rdynamic" => {
-                if matches!(kind, ModuleKind::DynamicMain) {
-                    args.extend(["-Xlinker", "--export-dynamic"].map(OsString::from));
-                }
-            }
+            // See main_export_args_v2. It means nothing for other modules.
+            LinkToken::Flag(flag) if flag == "-rdynamic" => {}
             // The driver puts these before the sysroot's directory, so that a project's
             // own library comes before one of the same name in the sysroot.
             LinkToken::Flag(flag) if flag == "-L" => {
@@ -1317,15 +1485,13 @@ fn build_link_args_v2(
                 }
             }
             LinkToken::Flag(flag) if flag.starts_with("-L") => args.push(OsString::from(flag)),
-            // Common in distributions' default flags, for libraries whose variables other
-            // modules may replace. The default above already binds functions, and coming
-            // later, these would undo it for variables.
+            // Common in distributions' default flags. wasm-ld does not know them, and the
+            // host binds functions like that.
             LinkToken::Flag(flag)
-                if state.user_settings.link_symbolic != Some(false)
-                    && matches!(
-                        flag.as_str(),
-                        "-Bsymbolic-functions" | "-Bsymbolic-non-weak-functions"
-                    ) => {}
+                if matches!(
+                    flag.as_str(),
+                    "-Bsymbolic-functions" | "-Bsymbolic-non-weak-functions"
+                ) => {}
             LinkToken::Flag(flag) => {
                 args.push(OsString::from("-Xlinker"));
                 args.push(OsString::from(flag));
@@ -1379,6 +1545,7 @@ fn build_link_args_v2(
         args.push(builtins.into_os_string());
     }
 
+    args.extend(export_args.iter().cloned());
     args.push(OsString::from("-o"));
     args.push(output.as_os_str().to_owned());
 
@@ -2656,15 +2823,15 @@ mod tests {
     }
 
     fn rendered_link_args_v2(state: &State, sysroot: &Path) -> Result<Vec<String>> {
+        let export_args: &[OsString] = match state.user_settings.module_kind() {
+            ModuleKind::DynamicMain => &["-Wl,@/exports".into()],
+            _ => &[],
+        };
         Ok(build_link_args_v2(
             state,
             sysroot,
             Path::new("/llvm/bin/wasm-ld"),
-            state
-                .user_settings
-                .module_kind()
-                .requires_pic()
-                .then_some(Path::new("/libc.list")),
+            export_args,
             &output_path(state)?,
         )?
         .iter()
@@ -2997,9 +3164,7 @@ mod tests {
             "--experimental-pic",
             "-pie",
             "--export-if-defined=__indirect_function_table",
-            "--export-dynamic-symbol-list=/libc.list",
-            "--export-dynamic-symbol=_ZTI*",
-            "--export-dynamic-symbol=_ZTS*",
+            "-Wl,@/exports",
             "--whole-archive",
             "--export-if-defined=__c_longjmp",
         ] {
@@ -3024,7 +3189,6 @@ mod tests {
             "-shared",
             "--unresolved-symbols=import-dynamic",
             "--export=__wasm_init_tls",
-            "--export-dynamic-symbol-list=/libc.list",
         ] {
             assert!(flags.iter().any(|f| f == flag), "{flag}: {flags:?}");
         }
@@ -3044,6 +3208,7 @@ mod tests {
         let compile = build_compile_args_v2(&side, Path::new("/p"));
         assert!(compile.iter().any(|f| f == "-fPIC"));
         assert!(compile.iter().any(|f| f == "-ftls-model=global-dynamic"));
+        assert!(compile.iter().any(|f| f == "-fno-assume-unique-vtables"));
         let mut settings = main.user_settings;
         settings.sysroot_prefix = PathBuf::from("/p");
         settings.sysroot_location = None;
@@ -3059,17 +3224,23 @@ mod tests {
     #[test]
     fn test_v2_rdynamic() {
         let sysroot = fake_v2_sysroot(false);
-        let exports_all = |args: &[&str]| {
-            rendered_link_args_v2(&compiler_args_state_v2(args, false), sysroot.path())
-                .unwrap()
-                .iter()
-                .any(|a| a == "--export-dynamic")
-        };
-        assert!(!exports_all(&["-pie", "in.o"]));
-        assert!(exports_all(&["-pie", "-rdynamic", "in.o"]));
-        assert!(exports_all(&["-pie", "-Wl,--export-dynamic", "in.o"]));
-        // Nothing can load a side module into a static program.
-        assert!(!exports_all(&["-rdynamic", "in.o"]));
+        for (args, everything) in [
+            (&["-pie", "in.o"][..], false),
+            (&["-pie", "-rdynamic", "in.o"], true),
+            (&["-pie", "-Wl,--export-dynamic", "in.o"], true),
+            (&["-pie", "-Xlinker", "-export-dynamic", "in.o"], true),
+            (&["-pie", "-Wl,--export-all", "in.o"], true),
+        ] {
+            let state = compiler_args_state_v2(args, false);
+            assert_eq!(
+                exports_everything(&state.args.link_args),
+                everything,
+                "{args:?}"
+            );
+            // The driver does not know the flag.
+            let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
+            assert!(!args.iter().any(|a| a == "-rdynamic"));
+        }
 
         let state = compiler_args_state_v2(&["-r", "-rdynamic", "in.o"], false);
         let args = build_relocatable_link_args_v2(&state).unwrap();
@@ -3077,7 +3248,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_runtime_symbol_list() {
+    fn test_v2_runtime_symbols() {
         // The index of `llvm-ar rcs libc.a a.o` with two symbols.
         let archive = |symbols: &[&str]| {
             let mut index = (symbols.len() as u32).to_be_bytes().to_vec();
@@ -3104,10 +3275,11 @@ mod tests {
         fs::write(lib_dir.join("libc.a"), archive(&libc)).unwrap();
         fs::write(lib_dir.join("libc++.a"), archive(&["_ZdlPv"])).unwrap();
         fs::write(lib_dir.join("libother.a"), archive(&["other"])).unwrap();
-        let list = v2_runtime_symbol_list(sysroot.path()).unwrap();
-        assert_eq!(
-            fs::read_to_string(list.path()).unwrap(),
-            "{\nfree;\nmalloc;\n_ZdlPv;\n};\n"
+        assert!(
+            v2_runtime_symbols(sysroot.path())
+                .unwrap()
+                .iter()
+                .eq(["_ZdlPv", "free", "malloc"])
         );
 
         for broken in [
@@ -3117,85 +3289,89 @@ mod tests {
             &archive(&["free"])[..70],
         ] {
             fs::write(lib_dir.join("libc.a"), broken).unwrap();
-            assert!(v2_runtime_symbol_list(sysroot.path()).is_err());
+            assert!(v2_runtime_symbols(sysroot.path()).is_err());
         }
     }
 
     #[test]
-    fn test_v2_module_exports() {
+    fn test_v2_module_symbols() {
         // Type and export sections; the exports are the functions f and free.
         let module = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x07\x0c\x02\x01f\0\0\x04free\0\x01";
-        assert_eq!(module_exports(module).unwrap(), ["f", "free"]);
-        assert_eq!(module_exports(&module[..14]).unwrap(), [""; 0]);
+        assert!(
+            module_exports(module)
+                .unwrap()
+                .into_iter()
+                .eq(["f", "free"])
+        );
+        assert_eq!(module_exports(&module[..14]), Some(BTreeSet::new()));
+        assert_eq!(module_symbol_imports(module), Some(BTreeSet::new()));
         for end in [0, 7, 13, 15, 20, module.len() - 1] {
             assert_eq!(module_exports(&module[..end]), None, "{end}");
         }
+        assert!(!is_side_module(module));
 
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("side.so");
-        fs::write(&path, module).unwrap();
-        let error = check_allocator_v2(&path, Path::new("out/side.so"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("out/side.so defines free itself"), "{error}");
-        fs::write(&path, &module[..14]).unwrap();
-        check_allocator_v2(&path, &path).unwrap();
+        let import = |namespace: &str, name: &str, ty: &[u8]| {
+            let mut import = vec![namespace.len() as u8];
+            import.extend(namespace.bytes());
+            import.push(name.len() as u8);
+            import.extend(name.bytes());
+            import.extend(ty);
+            import
+        };
+        let imports = [
+            import("env", "memory", &[2, 3, 1, 0x80, 0x80, 4]),
+            import("env", "table", &[1, 0x70, 0, 1]),
+            import("env", "__stack_pointer", &[3, 0x7f, 1]),
+            import("env", "__cpp_exception", &[4, 0, 0]),
+            import("env", "function", &[0, 0]),
+            import("GOT.func", "address", &[3, 0x7f, 1]),
+            import("GOT.mem", "variable", &[3, 0x7f, 1]),
+            import("wasix_v2", "syscall", &[0, 0]),
+        ];
+        let contents = [&[imports.len() as u8][..], &imports.concat()].concat();
+        // The section is longer than 127 bytes.
+        let size = [contents.len() as u8 | 0x80, (contents.len() >> 7) as u8];
+        let module = [
+            &b"\0asm\x01\0\0\0\0\x09\x08dylink.0\x02"[..],
+            &size,
+            &contents,
+        ]
+        .concat();
+        assert!(is_side_module(&module));
+        assert!(
+            module_symbol_imports(&module)
+                .unwrap()
+                .into_iter()
+                .eq(["address", "function", "variable"])
+        );
+        assert_eq!(module_symbol_imports(&module[..module.len() - 1]), None);
     }
 
     #[test]
-    fn test_install_output() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = |name: &str| dir.path().join(name);
-        fs::write(path("linked"), "new").unwrap();
-
-        install_output(&path("linked"), &path("missing")).unwrap();
-        assert_eq!(fs::read(path("missing")).unwrap(), b"new");
-
-        // A regular file is replaced, not written to: a program may have it mapped.
-        fs::write(path("file"), "old").unwrap();
-        fs::hard_link(path("file"), path("other")).unwrap();
-        install_output(&path("linked"), &path("file")).unwrap();
-        assert_eq!(fs::read(path("file")).unwrap(), b"new");
-        // In wasmer 7's in-memory filesystem the other name of the file changes too.
-        #[cfg(not(target_vendor = "wasmer"))]
-        assert_eq!(fs::read(path("other")).unwrap(), b"old");
-
-        assert!(install_output(&path("linked"), dir.path()).is_err());
-        assert!(install_output(&path("linked"), &path("no/dir")).is_err());
-        assert!(dir.path().is_dir());
-        // No temporary file is left behind.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    fn test_first_library() {
+        for (args, position) in [
+            (&["a.o", "b.a"][..], 2),
+            (&["a.o", "-lfoo", "b.o"], 1),
+            (&["-Lx", "-l", "foo"], 1),
+            (&["-Wl,--library=foo"], 0),
+            (&["a.o", "x/libfoo.so.1"], 1),
+        ] {
+            let state = compiler_args_state_v2(&[&["-shared"], args].concat(), false);
+            assert_eq!(first_library(&state.args.link_args), position, "{args:?}");
+        }
     }
 
     #[test]
     fn test_link_symbolic() {
-        let symbolic = |args: Vec<String>| -> Vec<String> {
-            args.into_iter()
-                .filter(|a| a.starts_with("-Bsymbolic"))
-                .collect()
-        };
+        let symbolic = |args: Vec<String>| args.iter().any(|a| a.starts_with("-Bsymbolic"));
         let sysroot = fake_v2_sysroot(false);
-        let mut state = compiler_args_state_v2(&["-shared", "in.o"], false);
-        for (setting, expected) in [
-            (None, &["-Bsymbolic-non-weak"][..]),
-            (Some(false), &[]),
-            (Some(true), &["-Bsymbolic"]),
-        ] {
+        // -Bsymbolic-functions is what the host does anyway.
+        let args = ["-shared", "-Wl,-Bsymbolic-functions", "in.o"];
+        let mut state = compiler_args_state_v2(&args, false);
+        for (setting, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
             state.user_settings.link_symbolic = setting;
             let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
             assert_eq!(symbolic(args), expected);
-        }
-        // -Bsymbolic-functions binds less than the default.
-        let user = ["-shared", "-Wl,-Bsymbolic-functions", "in.o"];
-        let mut state = compiler_args_state_v2(&user, false);
-        for (setting, expected) in [
-            (None, "-Bsymbolic-non-weak"),
-            (Some(false), "-Bsymbolic-functions"),
-            (Some(true), "-Bsymbolic"),
-        ] {
-            state.user_settings.link_symbolic = setting;
-            let args = rendered_link_args_v2(&state, sysroot.path()).unwrap();
-            assert_eq!(symbolic(args), [expected]);
         }
         // v1 keeps its default.
         let mut state = compiler_args_state(&["-shared", "in.o"], false);
