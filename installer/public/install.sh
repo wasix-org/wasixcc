@@ -10,7 +10,7 @@ WASIXCC_SYSROOT_TAG="latest"
 WASIXCC_LLVM_TAG="latest"
 WASIXCC_BINARYEN_TAG="latest"
 
-VERSION="0.4.7"
+VERSION="0.5.0"
 TARGET= # detected in detect_target()
 
 log() {
@@ -152,13 +152,12 @@ install_executables() {
 }
 
 # Download sysroot, LLVM, and Binaryen.
-# wasixccenv honors WASIXCC_TARGET: run the installer with
-# WASIXCC_TARGET=wasm32-wasixv2 to install the WASIX v2 toolchain instead. For
-# v2, 'latest' downloads the releases this wasixcc version is pinned to.
+# This installs the WASIX v2 toolchain, next to that of WASIX v1 if there is one. For v2,
+# 'latest' downloads the releases this wasixcc version is made for. wasixccenv honors
+# WASIXCC_TARGET: run the installer with WASIXCC_TARGET=wasm32-wasi to install the WASIX v1
+# toolchain instead.
 download_dependencies() {
-    if test -n "$WASIXCC_TARGET" ; then
-        log "Installing the toolchain for $WASIXCC_TARGET"
-    fi
+    log "Installing the toolchain for ${WASIXCC_TARGET:-wasm32-wasixv2}"
 
     case "$WASIXCC_SYSROOT_TAG" in
         latest) "$WASIXCC_EXECUTABLE" download-sysroot ;;
@@ -253,4 +252,8 @@ run the appropriate command to source the environment file for your shell:
 . ~/.wasixcc/env
 source ~/.wasixcc/env  # For fish
 source $"($nu.home-path)/.wasixcc/env.nu"  # For nushell"
+
+wasixcc builds for WASIX v2 by default since version 0.5.0. To build for WASIX v1, set
+WASIXCC_TARGET=wasm32-wasi, and run `wasixccenv download-all` with it if you have not
+installed the toolchain for v1. See https://github.com/wasix-org/wasixcc/blob/main/CHANGELOG.md
 '

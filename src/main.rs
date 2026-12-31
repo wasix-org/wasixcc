@@ -87,6 +87,7 @@ fn run_tool_with_passthrough_args(
         print_version();
     }
 
+    compiler::ensure_v2_llvm_exists(&user_settings)?;
     let tool_path = user_settings.llvm_location.get_tool_path(tool);
     let mut command = Command::new(tool_path);
     command.args(args);
@@ -99,6 +100,7 @@ fn run_tool_with_passthrough_args(
 fn run_pure(tool: &str, args: Vec<String>, mut user_settings: UserSettings) -> Result<()> {
     tracing::info!("Running {tool} in PURE mode");
     user_settings.apply_target_arg(&args);
+    compiler::ensure_v2_llvm(&user_settings)?;
     let mut command = Command::new(user_settings.llvm_location.get_tool_path(tool));
     command.args(args);
     compiler::run_command(command)

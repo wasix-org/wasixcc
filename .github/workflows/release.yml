@@ -122,6 +122,15 @@ jobs:
           fi
           echo "✓ install.sh version matches"
 
+      - name: Verify CHANGELOG.md section
+        run: |
+          VERSION="${{ steps.extract.outputs.version }}"
+          if ! grep -qxF "## $VERSION" CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md has no section '## $VERSION'"
+            exit 1
+          fi
+          echo "✓ CHANGELOG.md has a section for this version"
+
       - name: Version verification complete
         run: |
           echo "✓ All version checks passed for version ${{ steps.extract.outputs.version }}"
@@ -166,7 +175,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [build, publish-crates-io]
+    needs: [verify-version, build, publish-crates-io]
     runs-on: ubuntu-latest
     # Do NOT run on Pull Requests
     if: github.event_name != 'pull_request'
@@ -182,6 +191,12 @@ jobs:
         run: |
           find artifacts -name '*.tar.gz' -exec mv {} . \;
 
+      - name: Take the release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          awk -v heading="## $VERSION" '/^## /{on = ($0 == heading); next} on' CHANGELOG.md > release-notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
@@ -193,4 +208,5 @@ jobs:
           # publish) has already passed by the time we get here.
           draft: false
           prerelease: false
+          body_path: release-notes.md
           generate_release_notes: true

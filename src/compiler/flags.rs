@@ -225,15 +225,12 @@ fn update_build_settings_from_linker_flag(linker_flag: &Flag, user_settings: &mu
     }
 }
 
-// A `--target`/`-target` naming wasm32-wasixv2 selects v2 for this
-// invocation, taking precedence over the TARGET setting. Other values are
-// discarded later on, as before, and leave the configured target alone.
+// A `--target`/`-target` can select the target of this invocation, see
+// UserSettings::select_target. The flag itself is discarded later on.
 fn select_target_from_flags(flags: &[Flag], user_settings: &mut UserSettings) {
     for flag in flags {
-        if let Flag::WithValue("--target" | "-target", value, _) = flag
-            && let Some(target) = Target::from_target_arg(value)
-        {
-            user_settings.set_target(target);
+        if let Flag::WithValue("--target" | "-target", value, _) = flag {
+            user_settings.select_target(value);
         }
     }
 }
@@ -583,6 +580,7 @@ pub(super) fn prepare_linker_args(
 mod tests {
     use super::*;
     use crate::UserSettings;
+    use crate::args::gather_user_settings;
     use std::path::PathBuf;
 
     #[test]
@@ -1170,22 +1168,27 @@ mod tests {
     }
 
     #[test]
-    fn test_other_target_args_keep_configured_target() {
-        // v1 build systems (e.g. wasix-toolchain.cmake) pass a wasi triple;
-        // that keeps v1 by default...
-        for target in ["wasm32-wasi", "wasm32-wasmer-wasi", "wasm32-wasip1"] {
-            let mut us = UserSettings::default();
+    fn test_wasi_target_args_select_v1() {
+        let target_with = |settings: &[&str], target: &str| {
+            let settings: Vec<String> = settings.iter().map(|s| s.to_string()).collect();
+            let mut us = gather_user_settings(&settings, &Default::default()).unwrap();
             let args = vec![format!("--target={target}"), "in.c".to_string()];
             prepare_compiler_args(args, &mut us, false).unwrap();
-            assert_eq!(us.target, Target::Wasix, "{target}");
+            us.target
+        };
+
+        // v1 build systems (e.g. wasix-toolchain.cmake) pass a wasi triple...
+        for target in ["wasm32-wasi", "wasm32-wasmer-wasi", "wasm32-wasip1"] {
+            assert_eq!(target_with(&[], target), Target::Wasix, "{target}");
+            // ... which does not override an explicit TARGET=wasm32-wasixv2.
+            assert_eq!(target_with(&["TARGET=v2"], target), Target::WasixV2);
         }
 
-        // ... and does not override an explicit TARGET=wasm32-wasixv2.
-        let mut us = UserSettings::default();
-        us.set_target(Target::WasixV2);
-        let args = vec!["--target=wasm32-wasi".to_string(), "in.c".to_string()];
-        prepare_compiler_args(args, &mut us, false).unwrap();
-        assert_eq!(us.target, Target::WasixV2);
+        // Others are ignored.
+        for target in ["wasm32-unknown-unknown", "wasm32", "x86_64-linux-gnu"] {
+            assert_eq!(target_with(&[], target), Target::WasixV2, "{target}");
+            assert_eq!(target_with(&["TARGET=v1"], target), Target::Wasix);
+        }
     }
 
     #[test]

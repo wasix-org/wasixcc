@@ -1,0 +1,45 @@
+# Changelog
+
+Releases before 0.5.0 are described on the
+[releases page](https://github.com/wasix-org/wasixcc/releases).
+
+## 0.5.0
+
+### Breaking: builds for WASIX v2 by default
+
+`wasixcc` now builds for WASIX v2 (`wasm32-wasixv2`) if you do not say otherwise. Before, it
+built for WASIX v1 (`wasm32-wasi`).
+
+- **Programs for WASIX v2 need a version of Wasmer that supports it.** Wasmer 7.6 and earlier
+  cannot run them. <!-- TODO before the release: name the first version that can. -->
+- **To keep building for WASIX v1**, set `WASIXCC_TARGET=wasm32-wasi` in the environment, pass
+  `-sTARGET=wasm32-wasi`, or use `target: wasm32-wasi` with the GitHub action. Builds for v1 work
+  as in 0.4.7.
+- **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
+  switch, in a clean build directory.
+- **v2 has its own LLVM and sysroots.** The installer installs them next to those for v1. If you
+  update in another way, run `wasixccenv download-all`.
+- **v2 does not support everything that v1 does.** There is an error for OpenMP (`-fopenmp`),
+  `GENERATE_SHELL_SCRIPT`, `WASM_EXCEPTIONS=legacy`, and `PIC` with `WASM_EXCEPTIONS=no`.
+  Programs that call `fork` need `WASM_EXCEPTIONS=no`, which has no C++ exceptions and no dynamic
+  linking.
+
+Also changed by the new default:
+
+- **GitHub action:** `wasix-org/wasixcc@main` with the version `latest`, which is the default,
+  sets up v2. It stops with an error if `sysroot-tag` or `llvm-tag` is set, because these name
+  releases for v1; add `target: wasm32-wasi`. With a `version` before v0.5.0 it still sets up v1.
+  Older versions of the action, such as `wasixcc@v0.4.7`, also install the latest `wasixcc`
+  unless `version` is set.
+- **CMake:** use `wasixv2-toolchain.cmake`. `wasix-toolchain.cmake` is for v1, and needs
+  `WASIXCC_TARGET=wasm32-wasi` in the environment.
+- **`--target`:** if `TARGET` is not set, a WASI triple such as `--target=wasm32-wasi` or
+  `--target=wasm32-wasmer-wasi` now selects v1. It was ignored before.
+- **The Wasmer package `wasmer/wasixcc` still builds for v1**, because the clang and sysroot it
+  uses are for v1.
+
+### Added
+
+- WASIX v2: static programs, dynamic linking (`-pie`, `-shared`, `-rdynamic`) and programs that
+  use `fork`. See the [README](https://github.com/wasix-org/wasixcc#wasix-v2-and-v1).
+- `PURE=yes` passes the arguments through to clang, clang++ and wasm-ld unchanged.

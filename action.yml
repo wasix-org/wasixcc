@@ -18,27 +18,27 @@ inputs:
     default: ""
 
   target:
-    description: "Platform to set up: wasm32-wasi (WASIX v1) or wasm32-wasixv2 (WASIX v2). With wasm32-wasixv2, the v2 LLVM and sysroot are installed and WASIXCC_TARGET is exported for later steps."
+    description: "Platform to set up: wasm32-wasixv2 (WASIX v2) or wasm32-wasi (WASIX v1). Installs its LLVM and sysroot, and exports WASIXCC_TARGET for later steps. Defaults to the default of the installed version: wasm32-wasixv2, or wasm32-wasi before v0.5.0."
     required: false
-    default: "wasm32-wasi"
+    default: ""
 
   sysroot-tag:
-    description: "Tag of wasix-libc sysroot to install (e.g., v2025-01-01.1, latest)."
+    description: "With target wasm32-wasi: tag of wasix-libc sysroot to install (e.g., v2025-01-01.1, latest)."
     required: false
     default: "latest"
 
   llvm-tag:
-    description: "Tag of LLVM toolchain to install (e.g., v2025-01-01.1, latest)."
+    description: "With target wasm32-wasi: tag of LLVM toolchain to install (e.g., 21.1.206, latest)."
     required: false
     default: "latest"
 
   wasixv2-sysroot-tag:
-    description: "With target wasm32-wasixv2: tag of the v2 sysroot to install, or 'pinned' for the release wasixcc is pinned to."
+    description: "With target wasm32-wasixv2: tag of the v2 sysroot to install, or 'pinned' for the release this wasixcc is made for."
     required: false
     default: "pinned"
 
   wasixv2-llvm-tag:
-    description: "With target wasm32-wasixv2: tag of the LLVM 22.x toolchain to install, or 'pinned' for the release wasixcc is pinned to."
+    description: "With target wasm32-wasixv2: tag of the LLVM 22.x toolchain to install, or 'pinned' for the release this wasixcc is made for."
     required: false
     default: "pinned"
 
@@ -123,31 +123,6 @@ runs:
           fi
         fi
 
-    - name: Resolve target
-      id: target
-      shell: sh
-      run: |
-        case "${{ inputs.target }}" in
-          wasm32-wasi)
-            echo "settings=" >> $GITHUB_OUTPUT
-            echo "sysroot-tag=${{ inputs.sysroot-tag }}" >> $GITHUB_OUTPUT
-            echo "llvm-tag=${{ inputs.llvm-tag }}" >> $GITHUB_OUTPUT
-            echo "llvm-dir=llvm" >> $GITHUB_OUTPUT
-            ;;
-          wasm32-wasixv2)
-            echo "settings=-sTARGET=wasm32-wasixv2" >> $GITHUB_OUTPUT
-            echo "sysroot-tag=${{ inputs.wasixv2-sysroot-tag }}" >> $GITHUB_OUTPUT
-            echo "llvm-tag=${{ inputs.wasixv2-llvm-tag }}" >> $GITHUB_OUTPUT
-            echo "llvm-dir=llvm-wasixv2" >> $GITHUB_OUTPUT
-            # Later steps build for v2 without passing -sTARGET themselves.
-            echo "WASIXCC_TARGET=wasm32-wasixv2" >> $GITHUB_ENV
-            ;;
-          *)
-            echo "Error: unsupported target '${{ inputs.target }}' (expected wasm32-wasi or wasm32-wasixv2)"
-            exit 1
-            ;;
-        esac
-
     - name: Detect platform
       id: platform
       shell: sh
@@ -199,6 +174,44 @@ runs:
           fi
         fi
         echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+    - name: Resolve target
+      id: target
+      shell: sh
+      run: |
+        TARGET="${{ inputs.target }}"
+        if [ -n "$TARGET" ]; then
+          # Later steps build for this target without passing -sTARGET themselves.
+          echo "WASIXCC_TARGET=$TARGET" >> $GITHUB_ENV
+        else
+          case "${{ steps.resolve-version.outputs.version }}" in
+            v0.[0-4].*) TARGET=wasm32-wasi ;;
+            *) TARGET=wasm32-wasixv2 ;;
+          esac
+        fi
+        echo "Setting up wasixcc ${{ steps.resolve-version.outputs.version }} for $TARGET"
+
+        case "$TARGET" in
+          wasm32-wasi)
+            echo "sysroot-tag=${{ inputs.sysroot-tag }}" >> $GITHUB_OUTPUT
+            echo "llvm-tag=${{ inputs.llvm-tag }}" >> $GITHUB_OUTPUT
+            echo "llvm-dir=llvm" >> $GITHUB_OUTPUT
+            ;;
+          wasm32-wasixv2)
+            if [ "${{ inputs.sysroot-tag }}" != "latest" ] || [ "${{ inputs.llvm-tag }}" != "latest" ]; then
+              echo "::error::sysroot-tag and llvm-tag name releases for WASIX v1, but this sets up WASIX v2, the default since wasixcc v0.5.0. To build for WASIX v1, add 'target: wasm32-wasi'. For WASIX v2, remove them, or use wasixv2-sysroot-tag and wasixv2-llvm-tag."
+              exit 1
+            fi
+            echo "sysroot-tag=${{ inputs.wasixv2-sysroot-tag }}" >> $GITHUB_OUTPUT
+            echo "llvm-tag=${{ inputs.wasixv2-llvm-tag }}" >> $GITHUB_OUTPUT
+            echo "llvm-dir=llvm-wasixv2" >> $GITHUB_OUTPUT
+            ;;
+          *)
+            echo "::error::unsupported target '$TARGET' (expected wasm32-wasixv2 or wasm32-wasi)"
+            exit 1
+            ;;
+        esac
+        echo "settings=-sTARGET=$TARGET" >> $GITHUB_OUTPUT
 
     - name: Download wasixcc binary
       id: download

@@ -1,9 +1,10 @@
 [package]
 name = "wasmer/wasixcc"
-version = "0.4.7"
+version = "0.5.0"
 entrypoint = "wasixcc"
 
 [dependencies]
+# Its clang and sysroot are for WASIX v1, so all commands below set WASIXCC_TARGET.
 "wasmer/clang" = "20.1.501-rc.1"
 
 [[module]]
@@ -15,46 +16,46 @@ name = "wasixcc"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasix++"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasixcc++"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasixld"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_SYSROOT_PREFIX=/sysroot", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasixar"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasixnm"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_LLVM_LOCATION=/"]
 
 [[command]]
 name = "wasixranlib"
 module = "wasixcc"
 runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
-env = ["WASIXCC_LLVM_LOCATION=/"]
+env = ["WASIXCC_TARGET=wasm32-wasi", "WASIXCC_LLVM_LOCATION=/"]

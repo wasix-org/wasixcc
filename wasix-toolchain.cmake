@@ -1,4 +1,8 @@
-# Cmake toolchain description file for the Makefile for WASI
+# CMake toolchain file for WASIX v1 (wasm32-wasi). For v2, the default of wasixcc, use
+# wasixv2-toolchain.cmake.
+#
+# Export WASIXCC_TARGET=wasm32-wasi for the configuration and the build. The triple below
+# only selects v1 for the compiler, not for wasixar, wasixranlib and wasixccenv.
 cmake_minimum_required(VERSION 3.5.0)
 
 set(CMAKE_SYSTEM_NAME WASI) # Generic for now, to not trigger a Warning

@@ -66,6 +66,9 @@ const V2_SYSROOT_LIB_DIR: &str = "lib/wasm32-wasixv2";
 // empty, so wasixcc links this archive itself.
 const V2_BUILTINS_LIB: &str = "libclang_rt.builtins.a";
 
+// The first major version of LLVM with the v2 target.
+pub(crate) const V2_MIN_LLVM_VERSION: u32 = 22;
+
 // The module that v2 programs import the syscalls from. The sysroot decides it,
 // so it has to be the one V2_ASYNCIFY_IMPORTS names.
 const V2_IMPORT_MODULE: &str = "wasix_v2";
@@ -672,21 +675,51 @@ fn v2_driver_args(sysroot_path: &Path) -> Vec<OsString> {
     ]
 }
 
-// v2 needs the 22.x LLVM fork. Unlike v1 there is no system LLVM to fall back
-// to, so point at the fix instead of failing on a missing executable.
-fn ensure_v2_llvm(user_settings: &UserSettings) -> Result<()> {
-    if let LlvmLocation::DefaultPath(path) = &user_settings.llvm_location
+// Unlike v1, v2 has no system LLVM to fall back to, so say what to do instead of failing on
+// a missing executable.
+pub(crate) fn ensure_v2_llvm_exists(user_settings: &UserSettings) -> Result<()> {
+    if user_settings.target.is_v2()
+        && let LlvmLocation::DefaultPath(path) = &user_settings.llvm_location
         && !path.join("bin").exists()
     {
         bail!(
-            "No LLVM toolchain for wasm32-wasixv2 found at {}. Download it with \
-            `wasixccenv -sTARGET=wasm32-wasixv2 download-llvm`, or point \
-            -sLLVM_LOCATION at an installation of the wasix-org/llvm-project \
-            22.x fork.",
-            path.display()
+            "No LLVM toolchain for wasm32-wasixv2 found at {}. {}",
+            path.display(),
+            user_settings.target.install_hint()
         );
     }
     Ok(())
+}
+
+// v2 also needs the 22.x LLVM fork. An older clang takes the triple for plain WASI and
+// compiles for something that is neither v1 nor v2.
+pub(crate) fn ensure_v2_llvm(user_settings: &UserSettings) -> Result<()> {
+    ensure_v2_llvm_exists(user_settings)?;
+    let (LlvmLocation::DefaultPath(path) | LlvmLocation::UserProvided(path)) =
+        &user_settings.llvm_location;
+    if user_settings.target.is_v2()
+        && let Some(version) = clang_major_version(path)
+        && version < V2_MIN_LLVM_VERSION
+    {
+        bail!(
+            "LLVM {version} at {} cannot build for wasm32-wasixv2, which needs version \
+            {V2_MIN_LLVM_VERSION} or later of the wasix-org/llvm-project fork. {}",
+            path.display(),
+            user_settings.target.install_hint()
+        );
+    }
+    Ok(())
+}
+
+// Clang's resource directory is named after its major version.
+fn clang_major_version(llvm: &Path) -> Option<u32> {
+    std::fs::read_dir(llvm.join("lib/clang"))
+        .ok()?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            name.to_str()?.split('.').next()?.parse().ok()
+        })
+        .max()
 }
 
 // The first v2 sysroots are C only. Fail up front rather than on a missing C++ header or
@@ -719,7 +752,10 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
     let info = match std::fs::read(sysroot.join(BUILD_INFO)) {
         Ok(info) => info,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!("{shown} is not a wasm32-wasixv2 sysroot: it has no {BUILD_INFO}. {rebuild}.")
+            bail!(
+                "{shown} is not a wasm32-wasixv2 sysroot: it has no {BUILD_INFO}. {}",
+                user_settings.target.install_hint()
+            )
         }
         Err(error) => {
             return Err(error).with_context(|| format!("Could not read {BUILD_INFO} in {shown}"));
@@ -776,13 +812,15 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
 // broken output.
 fn check_v2_supported(user_settings: &UserSettings, build_settings: &BuildSettings) -> Result<()> {
     const TARGET: &str = "wasm32-wasixv2";
+    const USE_V1: &str = "WASIX v1 supports it: set WASIXCC_TARGET=wasm32-wasi";
 
     match user_settings.wasm_exceptions {
         // Exception handling, or the asyncify configuration without it.
         WasmExceptionStyle::Exnref | WasmExceptionStyle::Off => {}
         WasmExceptionStyle::Legacy => bail!(
             "WASM_EXCEPTIONS=legacy is not supported for {TARGET}: it uses exnref \
-            exception handling, or none in the asyncify configuration (WASM_EXCEPTIONS=no)"
+            exception handling, or none in the asyncify configuration (WASM_EXCEPTIONS=no). \
+            {USE_V1}"
         ),
     }
     if user_settings.pic && !matches!(user_settings.wasm_exceptions, WasmExceptionStyle::Exnref) {
@@ -791,10 +829,13 @@ fn check_v2_supported(user_settings: &UserSettings, build_settings: &BuildSettin
         );
     }
     if user_settings.generate_shell_script {
-        bail!("GENERATE_SHELL_SCRIPT is not supported for {TARGET} yet");
+        bail!("GENERATE_SHELL_SCRIPT is not supported for {TARGET} yet. {USE_V1}");
     }
     if build_settings.openmp {
-        bail!("OpenMP (-fopenmp) is not supported for {TARGET} yet");
+        bail!(
+            "OpenMP (-fopenmp) is not supported for {TARGET} yet. WASIX v1 \
+            (WASIXCC_TARGET=wasm32-wasi) accepts it, with a libomp of your own"
+        );
     }
     Ok(())
 }
@@ -3665,5 +3706,58 @@ mod tests {
         let args = args_of(&state).unwrap();
         assert_eq!(args[0], "--asyncify");
         assert_eq!(&args[2..], WASM_OPT_ENABLED_FEATURES);
+    }
+
+    #[test]
+    fn test_missing_or_old_llvm_for_v2() {
+        let tmp = TempDir::new().unwrap();
+        let mut us = UserSettings {
+            llvm_location: LlvmLocation::DefaultPath(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        // v1 falls back to a system LLVM.
+        ensure_v2_llvm(&us).unwrap();
+
+        us.target = Target::WasixV2;
+        let error = ensure_v2_llvm(&us).unwrap_err().to_string();
+        assert!(error.contains("No LLVM toolchain"), "{error}");
+        assert!(error.contains("WASIXCC_TARGET=wasm32-wasi"), "{error}");
+
+        fs::create_dir_all(tmp.path().join("bin")).unwrap();
+        fs::create_dir_all(tmp.path().join("lib/clang/21")).unwrap();
+        for location in [LlvmLocation::DefaultPath, LlvmLocation::UserProvided] {
+            us.llvm_location = location(tmp.path().to_path_buf());
+            let error = ensure_v2_llvm(&us).unwrap_err().to_string();
+            assert!(error.contains("LLVM 21"), "{error}");
+            // Archivers work with any LLVM.
+            ensure_v2_llvm_exists(&us).unwrap();
+        }
+
+        fs::create_dir_all(tmp.path().join("lib/clang/22")).unwrap();
+        ensure_v2_llvm(&us).unwrap();
+    }
+
+    #[test]
+    fn test_missing_sysroot_names_the_download() {
+        for (target, triple) in [
+            (Target::Wasix, "wasm32-wasi"),
+            (Target::WasixV2, "wasm32-wasixv2"),
+        ] {
+            let mut us = UserSettings {
+                sysroot_prefix: PathBuf::from("/nonexistent"),
+                ..Default::default()
+            };
+            us.set_target(target);
+            let error = us.ensure_sysroot_location().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("No sysroot for {triple} ")),
+                "{error}"
+            );
+            #[cfg(feature = "download")]
+            assert!(
+                error.contains(&format!("wasixccenv -sTARGET={triple} download-all")),
+                "{error}"
+            );
+        }
     }
 }

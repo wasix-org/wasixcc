@@ -9,7 +9,8 @@ use crate::compiler::{ModuleKind, WasmExceptionStyle};
 // Builds without the `download` feature (i.e. the WASIX build) have no
 // `wasixccenv download-*` commands to point at.
 #[cfg(feature = "download")]
-const LLVM_HINT: &str = "Use `wasixccenv download-llvm` to download a compatible version.";
+const LLVM_HINT: &str =
+    "Use `wasixccenv -sTARGET=wasm32-wasi download-llvm` to download a compatible version.";
 #[cfg(not(feature = "download"))]
 const LLVM_HINT: &str = "Use -sLLVM_LOCATION to point at a compatible installation.";
 
@@ -22,9 +23,9 @@ const BINARYEN_HINT: &str = "Use -sBINARYEN_LOCATION to point at a compatible in
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Target {
     /// WASIX v1: wasix-libc sysroots, compiled with `--target=wasm32-wasi`.
-    #[default]
     Wasix,
     /// WASIX v2: the v2 sysroot and the `wasm32-wasixv2` clang target.
+    #[default]
     WasixV2,
 }
 
@@ -47,19 +48,41 @@ impl Target {
             "wasm32-wasi" | "wasix" | "v1" => Ok(Target::Wasix),
             "wasm32-wasixv2" | "wasm32-unknown-wasixv2" | "wasixv2" | "v2" => Ok(Target::WasixV2),
             _ => bail!(
-                "Invalid value {value} for TARGET; expected wasm32-wasi (the default) \
-                or wasm32-wasixv2"
+                "Invalid value {value} for TARGET; expected wasm32-wasixv2 (WASIX v2, the \
+                default) or wasm32-wasi (WASIX v1)"
             ),
         }
     }
 
-    /// The target selected by a `--target`/`-target` value given to the
-    /// compiler. Only the v2 triples select a target; any other value keeps
-    /// the configured target and is discarded, as it always has been.
-    pub fn from_target_arg(value: &str) -> Option<Self> {
+    /// The target that a `--target`/`-target` value given to the compiler names: v2 for the
+    /// v2 triples, v1 for the WASI triples that v1 build systems pass, such as `wasm32-wasi`,
+    /// `wasm32-wasmer-wasi` and `wasm32-wasip1`. Any other value is ignored.
+    fn from_target_arg(value: &str) -> Option<Self> {
         match value {
             "wasm32-wasixv2" | "wasm32-unknown-wasixv2" => Some(Target::WasixV2),
-            _ => None,
+            _ => value
+                .strip_prefix("wasm32-")?
+                .split('-')
+                .any(|part| part.starts_with("wasi"))
+                .then_some(Target::Wasix),
+        }
+    }
+
+    /// What to do if the toolchain of this target is missing.
+    pub fn install_hint(self) -> String {
+        #[cfg(feature = "download")]
+        let hint = format!(
+            "Install the toolchain with `wasixccenv -sTARGET={} download-all`.",
+            self.triple()
+        );
+        #[cfg(not(feature = "download"))]
+        let hint = "Point -sLLVM_LOCATION and -sSYSROOT_PREFIX at an installation.".to_string();
+        match self {
+            Target::Wasix => hint,
+            Target::WasixV2 => format!(
+                "{hint} WASIX v2 is the default; to build for WASIX v1, set \
+                WASIXCC_TARGET=wasm32-wasi."
+            ),
         }
     }
 
@@ -162,6 +185,7 @@ impl Default for BinaryenLocation {
 #[derive(Debug)]
 pub struct UserSettings {
     pub target: Target,                             // key name: TARGET
+    pub target_is_set: bool,                        // whether TARGET is given
     pub sysroot_location: Option<PathBuf>,          // key name: SYSROOT
     pub sysroot_prefix: PathBuf,                    // key name: SYSROOT_PREFIX
     pub llvm_location: LlvmLocation,                // key name: LLVM_LOCATION
@@ -189,16 +213,17 @@ pub struct UserSettings {
     pub pure: bool,                                 // key name: PURE
 }
 
+// For tests, most of which are about v1; those of v2 call set_target.
 #[cfg(test)]
 impl Default for UserSettings {
     fn default() -> Self {
-        gather_user_settings(&[], &Default::default()).unwrap()
+        gather_user_settings(&["TARGET=wasm32-wasi".to_owned()], &Default::default()).unwrap()
     }
 }
 
 impl UserSettings {
-    /// Applies a `--target`/`-target` in `args` the way the compiler does: only the v2 triples
-    /// select a target. Used in PURE mode, which passes the arguments on unchanged.
+    /// Applies a `--target`/`-target` in `args` the way the compiler does. Used in PURE mode,
+    /// which passes the arguments on unchanged.
     pub fn apply_target_arg(&mut self, args: &[String]) {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -206,9 +231,20 @@ impl UserSettings {
                 "--target" | "-target" => iter.next().map(String::as_str),
                 _ => arg.strip_prefix("--target="),
             };
-            if let Some(target) = value.and_then(Target::from_target_arg) {
-                self.set_target(target);
+            if let Some(value) = value {
+                self.select_target(value);
             }
+        }
+    }
+
+    /// Applies the value of a `--target`/`-target` argument. A v2 triple selects v2. A WASI
+    /// triple selects v1, so that v1 build systems keep building for it, unless the TARGET
+    /// setting says otherwise.
+    pub fn select_target(&mut self, triple: &str) {
+        match Target::from_target_arg(triple) {
+            Some(Target::Wasix) if self.target_is_set => {}
+            Some(target) => self.set_target(target),
+            None => {}
         }
     }
 
@@ -258,7 +294,15 @@ impl UserSettings {
     pub fn ensure_sysroot_location(&self) -> Result<PathBuf> {
         let sysroot = self.sysroot_location()?;
         if !sysroot.is_dir() {
-            bail!("sysroot does not exist: {}", sysroot.display());
+            if self.sysroot_location.is_some() {
+                bail!("sysroot does not exist: {}", sysroot.display());
+            }
+            bail!(
+                "No sysroot for {} found at {}. {}",
+                self.target.triple(),
+                sysroot.display(),
+                self.target.install_hint()
+            );
         }
         Ok(sysroot)
     }
@@ -303,7 +347,9 @@ pub fn gather_user_settings(
     args: &[String],
     envs: &HashMap<String, String>,
 ) -> Result<UserSettings> {
-    let target = match try_get_user_setting_value("TARGET", args, envs)? {
+    let target_setting = try_get_user_setting_value("TARGET", args, envs)?;
+    let target_is_set = target_setting.is_some();
+    let target = match target_setting {
         Some(value) => Target::from_setting(&value)?,
         None => Target::default(),
     };
@@ -486,6 +532,7 @@ pub fn gather_user_settings(
 
     Ok(UserSettings {
         target,
+        target_is_set,
         sysroot_location: sysroot_location.map(Into::into),
         sysroot_prefix,
         llvm_location,
@@ -688,7 +735,7 @@ mod tests {
         assert_eq!(settings.module_kind, Some(ModuleKind::SharedLibrary));
         assert_eq!(settings.wasm_exceptions, WasmExceptionStyle::Exnref);
         assert!(!settings.pic);
-        assert_eq!(settings.target, Target::Wasix);
+        assert_eq!(settings.target, Target::WasixV2);
     }
 
     #[test]
@@ -706,11 +753,15 @@ mod tests {
 
         // -sTARGET beats WASIXCC_TARGET, which beats the default.
         let mut envs = HashMap::new();
-        envs.insert("WASIXCC_TARGET".to_string(), "wasm32-wasixv2".to_string());
+        assert_eq!(
+            gather_user_settings(&[], &envs).unwrap().target,
+            Target::WasixV2
+        );
+        envs.insert("WASIXCC_TARGET".to_string(), "wasm32-wasi".to_string());
         let settings = gather_user_settings(&[], &envs).unwrap();
-        assert_eq!(settings.target, Target::WasixV2);
-        let settings = gather_user_settings(&["TARGET=wasm32-wasi".to_string()], &envs).unwrap();
         assert_eq!(settings.target, Target::Wasix);
+        let settings = gather_user_settings(&["TARGET=wasm32-wasixv2".to_string()], &envs).unwrap();
+        assert_eq!(settings.target, Target::WasixV2);
     }
 
     #[test]
@@ -723,29 +774,31 @@ mod tests {
         assert!(settings.pure);
         assert!(gather_user_settings(&["PURE=maybe".to_string()], &envs).is_err());
 
-        // Only the v2 triples switch the target, in each spelling clang accepts.
+        // The target is taken from each spelling clang accepts.
         settings.apply_target_arg(&["--target=wasm32-unknown-unknown".to_string()]);
-        assert_eq!(settings.target, Target::Wasix);
+        assert_eq!(settings.target, Target::WasixV2);
         for args in [
-            vec!["--target=wasm32-wasixv2".to_string()],
-            vec!["-target".to_string(), "wasm32-unknown-wasixv2".to_string()],
-            vec!["--target".to_string(), "wasm32-wasixv2".to_string()],
+            vec!["--target=wasm32-wasi".to_string()],
+            vec!["-target".to_string(), "wasm32-wasmer-wasi".to_string()],
+            vec!["--target".to_string(), "wasm32-wasip1".to_string()],
         ] {
             let mut settings = gather_user_settings(&[], &envs).unwrap();
             settings.apply_target_arg(&args);
-            assert_eq!(settings.target, Target::WasixV2, "{args:?}");
+            assert_eq!(settings.target, Target::Wasix, "{args:?}");
+            settings.apply_target_arg(&["--target=wasm32-wasixv2".to_string()]);
+            assert_eq!(settings.target, Target::WasixV2);
         }
     }
 
     #[test]
     fn test_target_selects_default_locations() {
         let envs = HashMap::new();
-        let v1 = gather_user_settings(&["SYSROOT_PREFIX=/p".to_string()], &envs).unwrap();
-        let v2 = gather_user_settings(
-            &["SYSROOT_PREFIX=/p".to_string(), "TARGET=v2".to_string()],
+        let v1 = gather_user_settings(
+            &["SYSROOT_PREFIX=/p".to_string(), "TARGET=v1".to_string()],
             &envs,
         )
         .unwrap();
+        let v2 = gather_user_settings(&["SYSROOT_PREFIX=/p".to_string()], &envs).unwrap();
         assert_eq!(
             v1.sysroot_location().unwrap(),
             PathBuf::from("/p/sysroot-exnref-eh")
@@ -766,11 +819,11 @@ mod tests {
         // Switching target later (from --target) moves a default LLVM
         // location along, but never a user-provided one.
         let mut settings = gather_user_settings(&[], &envs).unwrap();
-        settings.set_target(Target::WasixV2);
-        assert_eq!(settings.llvm_location, v2.llvm_location);
+        settings.set_target(Target::Wasix);
+        assert_eq!(settings.llvm_location, v1.llvm_location);
         let mut settings =
             gather_user_settings(&["LLVM_LOCATION=/my/llvm".to_string()], &envs).unwrap();
-        settings.set_target(Target::WasixV2);
+        settings.set_target(Target::Wasix);
         assert_eq!(
             settings.llvm_location,
             LlvmLocation::UserProvided(PathBuf::from("/my/llvm"))
