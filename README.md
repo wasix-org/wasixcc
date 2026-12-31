@@ -78,7 +78,7 @@ To use `wasixcc` in your GitHub Action use the following snippet
 This will setup wasixcc and all dependencies in less than 10 seconds.
 
 It installs the toolchain for [WASIX v2](#wasix-v2-and-v1), or for v1 if `version` is before
-v0.5.0. To build for WASIX v1, pass `target: wasm32-wasi`:
+v0.5.0 or if `sysroot-tag` or `llvm-tag` is set, which are for v1. To build for WASIX v1, pass `target: wasm32-wasi`:
 
 ```yaml
 - name: Install wasixcc
@@ -87,8 +87,8 @@ v0.5.0. To build for WASIX v1, pass `target: wasm32-wasi`:
     target: wasm32-wasi
 ```
 
-`target` also sets `WASIXCC_TARGET` for the following steps. The inputs `sysroot-tag` and
-`llvm-tag` are for v1 only; those for v2 are `wasixv2-sysroot-tag` and `wasixv2-llvm-tag`.
+`target` also sets `WASIXCC_TARGET` for the following steps. The tags for v2 are
+`wasixv2-sysroot-tag` and `wasixv2-llvm-tag`.
 
 ## Usage
 
@@ -332,11 +332,13 @@ otherwise fail to load with a missing symbol such as `_ZdlPvm`.
 
 The asyncify configuration has no dynamic linking.
 
-### Not supported (v2)
+### Limits (v2)
 
-These fail with an error instead of producing broken output: `PIC` together with
-`WASM_EXCEPTIONS=no`, `WASM_EXCEPTIONS=legacy`, `GENERATE_SHELL_SCRIPT` and
-`-fopenmp`.
+- With `WASM_EXCEPTIONS=no`, linking a shared library is an error, and so is a program with
+  `PIC=yes` or `MODULE_KIND=dynamic-main`. `-fPIC` has no effect. `-pie` makes a static program,
+  with a warning.
+- `WASM_EXCEPTIONS=legacy` is the same as `yes`.
+- As for v1, `-fopenmp` needs a libomp that you build yourself: pass its directory with `-L`.
 
 On Windows and for the `wasmer/wasixcc` package, which gets its clang and sysroot from
 `wasmer/clang`, there is no toolchain for v2 to download. The package builds for v1.

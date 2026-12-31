@@ -143,21 +143,24 @@ fn run_linker() -> Result<()> {
 fn run_ar() -> Result<()> {
     tracing::info!("Starting in ar mode");
 
-    let (args, user_settings) = get_args_and_user_settings()?;
+    let (args, mut user_settings) = get_args_and_user_settings()?;
+    user_settings.accept_llvm_of_other_target();
     run_tool_with_passthrough_args("llvm-ar", args, user_settings)
 }
 
 fn run_nm() -> Result<()> {
     tracing::info!("Starting in nm mode");
 
-    let (args, user_settings) = get_args_and_user_settings()?;
+    let (args, mut user_settings) = get_args_and_user_settings()?;
+    user_settings.accept_llvm_of_other_target();
     run_tool_with_passthrough_args("llvm-nm", args, user_settings)
 }
 
 fn run_ranlib() -> Result<()> {
     tracing::info!("Starting in ranlib mode");
 
-    let (args, user_settings) = get_args_and_user_settings()?;
+    let (args, mut user_settings) = get_args_and_user_settings()?;
+    user_settings.accept_llvm_of_other_target();
     run_tool_with_passthrough_args("llvm-ranlib", args, user_settings)
 }
 

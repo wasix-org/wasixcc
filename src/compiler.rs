@@ -48,7 +48,12 @@ static WASM_OPT_ENABLED_FEATURES_V2: &[&str] = &[
 
 // What the v2 asyncify configuration compiles with: no wasm exceptions at all,
 // after the user's flags so they cannot turn them back on.
-const V2_ASYNCIFY_COMPILE_FLAGS: &[&str] = &["-fno-exceptions", "-mno-exception-handling"];
+const V2_ASYNCIFY_COMPILE_FLAGS: &[&str] = &[
+    "-fno-exceptions",
+    "-mno-exception-handling",
+    // There is no dynamic linking, so -fPIC would only make the code larger and slower.
+    "-fno-PIC",
+];
 
 // The v2 imports that unwind and rewind the stack in the asyncify
 // configuration, all that the ABI allows to; asyncify instruments only the code
@@ -579,7 +584,7 @@ fn build_compile_args_v2(state: &State, sysroot_path: &Path) -> Vec<OsString> {
     let mut command_args = v2_driver_args(sysroot_path);
     command_args.push(OsString::from("-c"));
     // Before the user's flags, as for v1, so that -fvisibility=hidden wins.
-    if state.user_settings.pic {
+    if state.user_settings.pic && !state.user_settings.is_v2_asyncify() {
         command_args.extend(
             [
                 "-fPIC",
@@ -808,33 +813,19 @@ fn check_v2_sysroot(user_settings: &UserSettings) -> Result<()> {
     Ok(())
 }
 
-// Reject the v1 features v2 does not support yet, instead of producing
-// broken output.
+// Fail before compiling if the result cannot work.
 fn check_v2_supported(user_settings: &UserSettings, build_settings: &BuildSettings) -> Result<()> {
-    const TARGET: &str = "wasm32-wasixv2";
-    const USE_V1: &str = "WASIX v1 supports it: set WASIXCC_TARGET=wasm32-wasi";
-
-    match user_settings.wasm_exceptions {
-        // Exception handling, or the asyncify configuration without it.
-        WasmExceptionStyle::Exnref | WasmExceptionStyle::Off => {}
-        WasmExceptionStyle::Legacy => bail!(
-            "WASM_EXCEPTIONS=legacy is not supported for {TARGET}: it uses exnref \
-            exception handling, or none in the asyncify configuration (WASM_EXCEPTIONS=no). \
-            {USE_V1}"
-        ),
-    }
-    if user_settings.pic && !matches!(user_settings.wasm_exceptions, WasmExceptionStyle::Exnref) {
+    if user_settings.is_v2_asyncify()
+        && user_settings.module_kind().requires_pic()
+        && !build_settings.relocatable
+    {
         bail!(
-            "PIC requires native exnref EH for {TARGET}; asyncify dynamic loading is unsupported"
-        );
-    }
-    if user_settings.generate_shell_script {
-        bail!("GENERATE_SHELL_SCRIPT is not supported for {TARGET} yet. {USE_V1}");
-    }
-    if build_settings.openmp {
-        bail!(
-            "OpenMP (-fopenmp) is not supported for {TARGET} yet. WASIX v1 \
-            (WASIXCC_TARGET=wasm32-wasi) accepts it, with a libomp of your own"
+            "WASM_EXCEPTIONS=no has no dynamic linking for wasm32-wasixv2: it cannot link a {}. \
+            Leave WASM_EXCEPTIONS out, or link statically.",
+            match user_settings.module_kind() {
+                ModuleKind::SharedLibrary => "shared library",
+                _ => "program that loads side modules (PIC=yes or MODULE_KIND=dynamic-main)",
+            }
         );
     }
     Ok(())
@@ -1473,7 +1464,9 @@ fn build_link_args_v2(
     // module crashes. A dynamic main program gets them whole below, and all of their
     // symbols would be duplicates. (libm, libpthread and others are empty in the
     // sysroot, and a project may have its own library of such a name.)
-    let links_cxx = state.cxx || state.user_settings.include_cpp_symbols;
+    // libomp needs the C++ runtime.
+    let links_cxx =
+        state.cxx || state.user_settings.include_cpp_symbols || state.build_settings.openmp;
     let provided = |library: &str| {
         let libc = library == "c";
         let cxx = CXX_RUNTIME_LIBS.contains(&library);
@@ -1538,6 +1531,9 @@ fn build_link_args_v2(
                     flag.as_str(),
                     "-Bsymbolic-functions" | "-Bsymbolic-non-weak-functions"
                 ) => {}
+            LinkToken::Flag(flag)
+                if state.user_settings.is_v2_asyncify()
+                    && matches!(flag.as_str(), "-pie" | "--pie") => {}
             LinkToken::Flag(flag) => {
                 args.push(OsString::from("-Xlinker"));
                 args.push(OsString::from(flag));
@@ -1548,6 +1544,11 @@ fn build_link_args_v2(
                 args.push(input.clone().into_os_string());
             }
         }
+    }
+
+    // As for v1, libomp is not part of the sysroot: the user passes its path with -L.
+    if state.build_settings.openmp {
+        args.push(OsString::from("-lomp"));
     }
 
     if !no_default_libs && !matches!(kind, ModuleKind::SharedLibrary) {
@@ -1960,8 +1961,8 @@ fn generate_shell_script(state: &State) -> Result<()> {
             &[
                 "--forward-host-env",
                 "--net",
-                "--dir",
-                "$SCRIPT_DIR",
+                "--volume",
+                "$SCRIPT_DIR:$SCRIPT_DIR",
                 "--cwd",
                 "$SCRIPT_DIR",
             ],
@@ -2311,7 +2312,7 @@ mod tests {
         assert!(script_content.contains("wasmer run"));
         assert!(script_content.contains("--forward-host-env"));
         assert!(script_content.contains("--net"));
-        assert!(script_content.contains("--dir"));
+        assert!(script_content.contains(r#""--volume" "$SCRIPT_DIR:$SCRIPT_DIR""#));
         assert!(script_content.contains("--cwd"));
         assert!(script_content.contains("\"$SCRIPT_DIR/testprog.wasm\" -- \"$@\""));
 
@@ -3159,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_rejects_unsupported_modes() {
+    fn test_v2_asyncify_refuses_only_dynamic_linking() {
         let check = |state: &State| check_v2_supported(&state.user_settings, &state.build_settings);
 
         assert!(check(&compiler_args_state_v2(&["in.c"], false)).is_ok());
@@ -3175,29 +3176,82 @@ mod tests {
                 "{args:?}"
             );
         }
-        let err = check(&compiler_args_state_v2(&["-fopenmp", "in.c"], false)).unwrap_err();
-        assert!(format!("{err}").contains("OpenMP"), "{err}");
 
-        for (key, value) in [
-            ("WASM_EXCEPTIONS", "legacy"),
-            ("GENERATE_SHELL_SCRIPT", "yes"),
+        // The asyncify configuration only refuses what needs dynamic linking.
+        let asyncify = |settings: &[&str], args: &[&str]| {
+            let settings: Vec<String> = ["TARGET=wasm32-wasixv2", "WASM_EXCEPTIONS=no"]
+                .iter()
+                .chain(settings)
+                .map(|setting| setting.to_string())
+                .collect();
+            let mut user_settings =
+                crate::args::gather_user_settings(&settings, &Default::default()).unwrap();
+            let args = args.iter().map(|arg| arg.to_string());
+            let (args, build_settings) =
+                prepare_compiler_args(args, &mut user_settings, false).unwrap();
+            check_v2_supported(&user_settings, &build_settings)?;
+            anyhow::Ok(State {
+                user_settings,
+                build_settings,
+                args,
+                cxx: false,
+                temp_dir: PathBuf::from("."),
+            })
+        };
+        let root = fake_v2_sysroot(false);
+        for (settings, args) in [
+            (&[][..], &["-fPIC", "-c", "in.c"][..]),
+            (&["PIC=yes"], &["-c", "in.c"]),
+            (&["PIC=yes"], &["-r", "in.o"]),
+            (&[], &["-fPIC", "in.c"]),
+            (&[], &["-fPIE", "-pie", "in.c"]),
+            (&[], &["-Wl,-pie", "in.c"]),
         ] {
-            let mut user_settings = crate::args::gather_user_settings(
-                &[
-                    "TARGET=wasm32-wasixv2".to_string(),
-                    format!("{key}={value}"),
-                ],
-                &Default::default(),
-            )
-            .unwrap();
-            let (_, build_settings) =
-                prepare_compiler_args(["in.c".to_string()], &mut user_settings, false).unwrap();
-            let err = check_v2_supported(&user_settings, &build_settings).unwrap_err();
+            let state = asyncify(settings, args).unwrap();
             assert!(
-                format!("{err}").contains("wasm32-wasixv2"),
-                "{key}={value}: {err}"
+                state
+                    .user_settings
+                    .sysroot_location()
+                    .unwrap()
+                    .ends_with("sysroot-wasixv2-asyncify")
             );
+            let compile = rendered_compile_args(&state);
+            let last = compile
+                .iter()
+                .rfind(|arg| arg.to_lowercase().contains("pic"));
+            assert_eq!(last.unwrap(), "-fno-PIC", "{args:?}: {compile:?}");
+            if state.user_settings.module_kind() == ModuleKind::StaticMain {
+                let link = rendered_link_args_v2(&state, root.path()).unwrap();
+                assert!(!link.iter().any(|arg| arg == "-pie"), "{args:?}: {link:?}");
+            }
         }
+        for (settings, args) in [
+            (&[][..], &["-shared", "in.c"][..]),
+            (&[], &["-fPIC", "-shared", "in.o"]),
+            (&["PIC=yes"], &["in.c"]),
+            (&["MODULE_KIND=dynamic-main"], &["in.c"]),
+        ] {
+            let error = asyncify(settings, args).err().unwrap().to_string();
+            assert!(error.contains("no dynamic linking"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_v2_openmp_links_libomp() {
+        let root = fake_v2_sysroot(true);
+        for args in [
+            &["-fopenmp", "-L/omp", "in.o"][..],
+            &["-fopenmp", "-pie", "in.o"],
+        ] {
+            let link = rendered_link_args_v2(&compiler_args_state_v2(args, false), root.path());
+            let link = link.unwrap();
+            let position = |name: &str| link.iter().position(|arg| arg == name).unwrap();
+            assert!(position("-lomp") < position("-lc++"), "{link:?}");
+        }
+        let side = compiler_args_state_v2(&["-fopenmp", "-shared", "in.o"], false);
+        let link = rendered_link_args_v2(&side, root.path()).unwrap();
+        assert!(link.iter().any(|arg| arg == "-lomp"));
+        assert!(!link.iter().any(|arg| arg == "-lc++"));
     }
 
     #[test]
@@ -3264,7 +3318,6 @@ mod tests {
         );
         settings.wasm_exceptions = WasmExceptionStyle::Off;
         assert!(check_v2_supported(&settings, &main.build_settings).is_err());
-        assert!(settings.sysroot_location().is_err());
     }
 
     #[test]
@@ -3583,6 +3636,7 @@ mod tests {
             ("ehpic", &["in.c"], eh, true),
             ("ehpic", &["-shared", "in.c"], eh, true),
             ("asyncify", &["in.c"], asyncify, true),
+            ("asyncify", &["-fPIC", "in.c"], asyncify, true),
             ("asyncify", &["-c", "in.c"], eh, false),
         ] {
             fs::write(
@@ -3640,7 +3694,8 @@ mod tests {
         assert!(
             args.ends_with(&[
                 "-fno-exceptions".to_string(),
-                "-mno-exception-handling".to_string()
+                "-mno-exception-handling".to_string(),
+                "-fno-PIC".to_string(),
             ]),
             "{args:?}"
         );

@@ -20,16 +20,15 @@ built for WASIX v1 (`wasm32-wasi`).
   error until the program misbehaves.
 - **v2 has its own LLVM and sysroots.** The installer installs them next to those for v1. If you
   update in another way, run `wasixccenv download-all`.
-- **v2 does not support everything that v1 does.** There is an error for OpenMP (`-fopenmp`),
-  `GENERATE_SHELL_SCRIPT`, `WASM_EXCEPTIONS=legacy`, and `PIC` with `WASM_EXCEPTIONS=no`.
-  Programs that call `fork` need `WASM_EXCEPTIONS=no`, which has no C++ exceptions and no dynamic
-  linking.
+- **Programs that call `fork` need `WASM_EXCEPTIONS=no`**, which has no C++ exceptions and no
+  dynamic linking. `-fPIC` is accepted there and has no effect.
+- **OpenMP** needs a libomp built for v2, which `wasixcc` does not provide, as for v1.
 
 Also changed by the new default:
 
 - **GitHub action:** `wasix-org/wasixcc@main` with the version `latest`, which is the default,
-  sets up v2. It stops with an error if `sysroot-tag` or `llvm-tag` is set, because these name
-  releases for v1; add `target: wasm32-wasi`. With a `version` before v0.5.0 it still sets up v1.
+  sets up v2. With a `version` before v0.5.0, or if `sysroot-tag` or `llvm-tag` is set, it still
+  sets up v1.
   Older versions of the action, such as `wasixcc@v0.4.7`, also install the latest `wasixcc`
   unless `version` is set.
 - **CMake:** use `wasixv2-toolchain.cmake`. `wasix-toolchain.cmake` is for v1, and needs
@@ -38,6 +37,13 @@ Also changed by the new default:
   `--target=wasm32-wasmer-wasi` now selects v1. It was ignored before.
 - **The Wasmer package `wasmer/wasixcc` still builds for v1**, because the clang and sysroot it
   uses are for v1.
+
+### Changed
+
+- Scripts from `GENERATE_SHELL_SCRIPT` pass `--volume` to Wasmer instead of `--dir`, which is
+  deprecated.
+- `wasixar`, `wasixnm` and `wasixranlib` use the LLVM of the other target if only that is
+  installed.
 
 ### Added
 

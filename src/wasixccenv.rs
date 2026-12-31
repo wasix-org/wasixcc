@@ -266,8 +266,7 @@ specified first (e.g., 'wasixccenv -sSYSROOT=... download-sysroot').
 The following configuration options are available:
   TARGET=<TARGET>          The platform to build for:
                            * wasm32-wasixv2 (default): WASIX v2, using the
-                                 v2 sysroots and the 22.x LLVM fork. No
-                                 legacy exceptions.
+                                 v2 sysroots and the 22.x LLVM fork.
                                  WASM_EXCEPTIONS=no selects its asyncify
                                  configuration, which programs that fork
                                  need; C++ has no exceptions there.
@@ -393,11 +392,13 @@ The following configuration options are available:
                                support the standardized exnref proposal. By
                                default, wasm-opt is then used to transform
                                the resulting module into one that uses exnref-
-                               based EH.
+                               based EH. For wasm32-wasixv2, same as 'yes'.
   PIC=<BOOL>               Whether to enable position-independent code (PIC),
                            required for dynamic linking. PIC will be enabled
                            if module kind is `dynamic-main` or `shared-library`,
                            or if the `-fPIC` flag is passed to the compiler.
+                           It has no effect on objects and libraries for
+                           wasm32-wasixv2 with WASM_EXCEPTIONS=no.
   LINK_SYMBOLIC=<BOOL>     Whether to link the output with `-Bsymbolic`, which
                            binds defined symbols locally, hence preventing
                            similarly named symbols from other modules from
@@ -422,8 +423,9 @@ The following configuration options are available:
                            Additional arguments to be passed to wasmer in
                            the shell script. There will be a $SCRIPT_DIR
                            variable in the script pointing to the script's
-                           directory. The default is to pass `--dir $SCRIPT_DIR
-                           --cwd $SCRIPT_DIR --net --forward-host-env`. Specifying
+                           directory. The default is to pass `--volume
+                           $SCRIPT_DIR:$SCRIPT_DIR --cwd $SCRIPT_DIR --net
+                           --forward-host-env`. Specifying
                            a non-empty list will *override* the default
                            rather than be appended to it. Options must be
                            separated with colons (':').

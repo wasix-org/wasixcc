@@ -195,6 +195,8 @@ fn update_build_settings_from_compiler_flag(
         // driver's OpenMP runtime request and translate it in build_link_args.
         Flag::Simple("-fopenmp" | "-fopenmp=libomp") => build_settings.openmp = true,
         Flag::Simple("-fno-openmp") => build_settings.openmp = false,
+        // Build systems pass it for static libraries too, where it is not needed.
+        Flag::Simple("-fPIC") if user_settings.is_v2_asyncify() => {}
         Flag::Simple("-fPIC") => user_settings.pic = true,
         Flag::Simple("-fno-PIC") => user_settings.pic = false,
         Flag::Simple("--wasm-opt") => build_settings.use_wasm_opt = true,
@@ -205,10 +207,24 @@ fn update_build_settings_from_compiler_flag(
         Flag::Simple("-shared") if user_settings.module_kind.is_none() => {
             user_settings.module_kind = Some(ModuleKind::SharedLibrary);
         }
-        Flag::Simple("-pie") if user_settings.module_kind.is_none() => {
-            user_settings.module_kind = Some(ModuleKind::DynamicMain);
-        }
+        Flag::Simple("-pie") => select_dynamic_main(user_settings),
         _ => {}
+    }
+}
+
+// `-pie` is also a common hardening flag. The asyncify configuration of v2 has no dynamic
+// programs, but a static one does the same unless it calls dlopen.
+fn select_dynamic_main(user_settings: &mut UserSettings) {
+    if user_settings.module_kind.is_some() {
+        return;
+    }
+    if user_settings.is_v2_asyncify() {
+        eprintln!(
+            "warning: -pie has no effect with WASM_EXCEPTIONS=no: the program is static and \
+            cannot load side modules with dlopen"
+        );
+    } else {
+        user_settings.module_kind = Some(ModuleKind::DynamicMain);
     }
 }
 
@@ -218,9 +234,7 @@ fn update_build_settings_from_linker_flag(linker_flag: &Flag, user_settings: &mu
         Flag::Simple("-shared") if user_settings.module_kind.is_none() => {
             user_settings.module_kind = Some(ModuleKind::SharedLibrary);
         }
-        Flag::Simple("-pie") if user_settings.module_kind.is_none() => {
-            user_settings.module_kind = Some(ModuleKind::DynamicMain);
-        }
+        Flag::Simple("-pie") => select_dynamic_main(user_settings),
         _ => {}
     }
 }

@@ -86,13 +86,17 @@ impl Target {
         }
     }
 
-    fn default_llvm_location(self) -> PathBuf {
-        let dir = match self {
+    fn default_llvm_dir(self) -> &'static str {
+        match self {
             Target::Wasix => "llvm",
             // v2 needs the 22.x LLVM fork, which must not replace the 21.x
             // install v1 uses.
             Target::WasixV2 => "llvm-wasixv2",
-        };
+        }
+    }
+
+    fn default_llvm_location(self) -> PathBuf {
+        let dir = self.default_llvm_dir();
         std::env::home_dir()
             .map(|home| home.join(".wasixcc").join(dir))
             .unwrap_or_else(|| PathBuf::from("/lib/wasixcc").join(dir))
@@ -257,17 +261,37 @@ impl UserSettings {
         }
     }
 
+    /// Whether this is v2's configuration for programs that fork. It has no dynamic linking.
+    pub fn is_v2_asyncify(&self) -> bool {
+        self.target.is_v2() && !self.wasm_exceptions.is_enabled()
+    }
+
+    /// For tools that work with the objects of both targets: if the LLVM of the target is not
+    /// installed, use that of the other one.
+    pub fn accept_llvm_of_other_target(&mut self) {
+        if let LlvmLocation::DefaultPath(path) = &mut self.llvm_location
+            && !path.join("bin").exists()
+        {
+            let other = match self.target {
+                Target::Wasix => Target::WasixV2,
+                Target::WasixV2 => Target::Wasix,
+            };
+            let other = path.with_file_name(other.default_llvm_dir());
+            if other.join("bin").exists() {
+                *path = other;
+            }
+        }
+    }
+
     pub fn sysroot_location(&self) -> Result<PathBuf> {
         if let Some(sysroot) = self.sysroot_location.as_deref() {
             Ok(sysroot.to_owned())
         } else if self.target.is_v2() {
             // One sysroot per v2 build configuration: exception handling
-            // (the default), a native EH/PIC archive, or asyncify without EH.
+            // (the default), a native EH/PIC archive, or asyncify without EH,
+            // where PIC has no effect.
             match (self.wasm_exceptions, self.pic) {
-                (WasmExceptionStyle::Off, true) => {
-                    bail!("PIC without native EH is not supported for wasm32-wasixv2")
-                }
-                (WasmExceptionStyle::Off, false) => {
+                (WasmExceptionStyle::Off, _) => {
                     Ok(self.sysroot_prefix.join("sysroot-wasixv2-asyncify"))
                 }
                 (_, true) => Ok(self.sysroot_prefix.join("sysroot-wasixv2-ehpic")),
@@ -842,5 +866,27 @@ mod tests {
             settings.sysroot_location().unwrap(),
             PathBuf::from("/my/sysroot")
         );
+    }
+
+    #[test]
+    fn test_tools_accept_the_llvm_of_the_other_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (v1, v2) = (tmp.path().join("llvm"), tmp.path().join("llvm-wasixv2"));
+        let accepted = |location: LlvmLocation| {
+            let mut us = gather_user_settings(&[], &HashMap::new()).unwrap();
+            us.llvm_location = location;
+            us.accept_llvm_of_other_target();
+            us.llvm_location
+        };
+        let default_v2 = LlvmLocation::DefaultPath(v2.clone());
+
+        assert_eq!(accepted(default_v2.clone()), default_v2);
+        std::fs::create_dir_all(v1.join("bin")).unwrap();
+        assert_eq!(accepted(default_v2.clone()), LlvmLocation::DefaultPath(v1));
+        // Never instead of one that the user names.
+        let user = LlvmLocation::UserProvided(v2.clone());
+        assert_eq!(accepted(user.clone()), user);
+        std::fs::create_dir_all(v2.join("bin")).unwrap();
+        assert_eq!(accepted(default_v2.clone()), default_v2);
     }
 }
