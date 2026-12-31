@@ -195,7 +195,7 @@ v2 sysroot (musl, exposing the Linux syscall ABI) and the 22.x line of the
 - **Programs for v2 need a version of Wasmer that supports WASIX v2.** Wasmer 7.6 and earlier
   cannot run them.
 - **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
-  switch, in a clean build directory.
+  switch, in a clean build directory. The linker does not detect a mix.
 - To keep building for v1, set `TARGET`: `WASIXCC_TARGET=wasm32-wasi` in the environment, or
   `-sTARGET=wasm32-wasi`. See [WASIX v1](#wasix-v1).
 

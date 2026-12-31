@@ -11,12 +11,13 @@ Releases before 0.5.0 are described on the
 built for WASIX v1 (`wasm32-wasi`).
 
 - **Programs for WASIX v2 need a version of Wasmer that supports it.** Wasmer 7.6 and earlier
-  cannot run them. <!-- TODO before the release: name the first version that can. -->
+  cannot run them, and fail with `Error while importing "env"."memory": unknown import`. <!-- TODO before the release: name the first version that can. -->
 - **To keep building for WASIX v1**, set `WASIXCC_TARGET=wasm32-wasi` in the environment, pass
   `-sTARGET=wasm32-wasi`, or use `target: wasm32-wasi` with the GitHub action. Builds for v1 work
   as in 0.4.7.
 - **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
-  switch, in a clean build directory.
+  switch, in a clean build directory. The linker does not detect a mix, so there may be no
+  error until the program misbehaves.
 - **v2 has its own LLVM and sysroots.** The installer installs them next to those for v1. If you
   update in another way, run `wasixccenv download-all`.
 - **v2 does not support everything that v1 does.** There is an error for OpenMP (`-fopenmp`),
