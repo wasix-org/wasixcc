@@ -1,7 +1,7 @@
 //! End-to-end tests for `TARGET=wasm32-wasixv2`: compile and link C and C++
 //! programs with the real toolchain and check the modules' imports.
 //!
-//! It needs the v2 LLVM fork and the libc2 sysroot, found the same way wasixcc
+//! It needs the v2 LLVM fork and the v2 sysroot, found the same way wasixcc
 //! finds them (`WASIXCC_LLVM_LOCATION` or `~/.wasixcc/llvm-wasixv2`,
 //! `WASIXCC_SYSROOT` or `~/.wasixcc/sysroot/sysroot-wasixv2`). Without them the
 //! test is skipped, unless `WASIXCC_TEST_WASIXV2_REQUIRED=1`. The side module and
@@ -686,6 +686,132 @@ fn exports_for_linked_side_modules_for_wasixv2() {
                 "{file}: {name}"
             );
         }
+    }
+}
+
+/// The program shares C++ data with a library on its command line. `-rdynamic` also takes what
+/// the library needs from an archive.
+#[test]
+fn shared_data_with_linked_side_modules_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
+    if !sysroot.join("lib/wasm32-wasixv2/libc++.a").exists() {
+        eprintln!("skipping: no libc++ in {}", sysroot.display());
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    let header = "#include <string>\n\
+        inline int &counter() { static int value = 1; return value; }\n\
+        inline std::string text = std::string(\"text\");\n\
+        inline int constant = 1;\n\
+        extern \"C\" int side(); extern \"C\" int in_archive();\n";
+    for (name, contents) in [
+        ("shared.h", header),
+        (
+            "side.cc",
+            "#include \"shared.h\"\nint side() \
+             { return ++counter() + text.size() + constant + in_archive(); }",
+        ),
+        ("archive.cc", "extern \"C\" int in_archive() { return 1; }"),
+        (
+            "main.cc",
+            "#include \"shared.h\"\nint main_only() { return 1; }\n\
+             int main() { return side() + counter() + text.size() + constant; }",
+        ),
+    ] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    for (name, args) in [
+        ("wasix++", "-shared side.cc -o libside.so"),
+        ("wasix++", "-fPIC -c archive.cc"),
+        ("wasixar", "rcs libarchive.a archive.o"),
+        (
+            "wasix++",
+            "-pie main.cc -L. -lside -larchive -o default.wasm",
+        ),
+        (
+            "wasix++",
+            "-pie -O2 -flto main.cc -L. -lside -larchive -o lto.wasm",
+        ),
+        (
+            "wasix++",
+            "-pie -rdynamic main.cc -L. -lside -larchive -o all.wasm",
+        ),
+    ] {
+        let mut command = tool(dir, name);
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
+        run(command);
+    }
+    for file in ["default.wasm", "lto.wasm", "all.wasm"] {
+        let exports = exports(&std::fs::read(dir.join(file)).unwrap());
+        for (name, exported) in [
+            ("_ZZ7countervE5value", true),
+            ("text", true),
+            ("_ZGV4text", true),
+            ("in_archive", true),
+            ("_Z9main_onlyv", file == "all.wasm"),
+        ] {
+            assert_eq!(
+                exports.iter().any(|export| export == name),
+                exported,
+                "{file}: {name}"
+            );
+        }
+    }
+}
+
+/// Compiled sources must not get between a linker option and its value, although that can look
+/// like a library. The library can exist from an earlier build.
+#[test]
+fn library_name_as_option_value_for_wasixv2() {
+    if !toolchain_available() {
+        return;
+    }
+    let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
+    if !sysroot.exists() {
+        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let dir = dir.path();
+    for name in ["a", "b", "c"] {
+        let source = format!("int in_{name}(void) {{ return 1; }}\n");
+        std::fs::write(dir.join(format!("{name}.c")), source).unwrap();
+    }
+    for args in [
+        "-fPIC -c b.c",
+        "-shared -Wl,-soname,libx.so a.c -o libx.so",
+        "-shared -Wl,-soname,libx.so a.c b.o c.c -o libx.so",
+        "-shared -Wl,-Map,libx.so.map a.c b.o c.c -o map.so",
+        "-shared -Wl,-soname -Wl,libx.so a.c b.o c.c -o split.so",
+        "-shared a.c -Xlinker -soname -Xlinker libx.so b.o c.c -o xlinker.so",
+    ] {
+        let mut command = tool(dir, "wasixcc");
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.arg("-sTARGET=wasm32-wasixv2").args(args.split(' '));
+        run(command);
+    }
+    for file in ["libx.so", "map.so", "split.so", "xlinker.so"] {
+        let exports = exports(&std::fs::read(dir.join(file)).unwrap());
+        for name in ["in_a", "in_b", "in_c"] {
+            assert!(exports.iter().any(|n| n == name), "{file} has no {name}");
+        }
+    }
+    assert!(dir.join("libx.so.map").exists());
+
+    // An output that cannot be read back.
+    #[cfg(unix)]
+    {
+        let mut command = tool(dir, "wasixcc");
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.args("-sTARGET=wasm32-wasixv2 -shared a.c -o /dev/stdout".split(' '));
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(exports(&output.stdout).iter().any(|name| name == "in_a"));
     }
 }
 

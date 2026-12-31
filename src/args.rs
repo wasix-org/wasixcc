@@ -24,7 +24,7 @@ pub enum Target {
     /// WASIX v1: wasix-libc sysroots, compiled with `--target=wasm32-wasi`.
     #[default]
     Wasix,
-    /// WASIX v2: the libc2 sysroot and the `wasm32-wasixv2` clang target.
+    /// WASIX v2: the v2 sysroot and the `wasm32-wasixv2` clang target.
     WasixV2,
 }
 

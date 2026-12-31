@@ -165,8 +165,8 @@ jobs:
           ls -lh hello_cpp.wasm
 
   # The action with target: wasm32-wasixv2. It needs the pinned
-  # wasix-org/llvm-project 22.x and libc2 releases, which are not published
-  # yet; set the repository variable WASIXV2_TOOLCHAIN_PUBLISHED to 'true'
+  # wasix-org/llvm-project 22.x and v2 sysroot releases, which are not
+  # published yet; set the repository variable WASIXV2_TOOLCHAIN_PUBLISHED to 'true'
   # once they are (as for the toolchain-test-wasixv2 job in pr-checks.yml).
   test-action-wasixv2:
     needs: build-release-bundle

@@ -33,7 +33,7 @@ inputs:
     default: "latest"
 
   wasixv2-sysroot-tag:
-    description: "With target wasm32-wasixv2: tag of the libc2 sysroot to install, or 'pinned' for the release wasixcc is pinned to."
+    description: "With target wasm32-wasixv2: tag of the v2 sysroot to install, or 'pinned' for the release wasixcc is pinned to."
     required: false
     default: "pinned"
 

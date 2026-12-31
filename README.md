@@ -220,12 +220,12 @@ kind to dynamic-main by passing `-sMODULE_KIND=dynamic-main`.
 ## WASIX v2 (preview)
 
 `wasixcc` can also build for WASIX v2 (`wasm32-wasixv2`), which pairs the
-libc2 sysroot (musl, exposing the Linux syscall ABI) with the 22.x line of the
+v2 sysroot (musl, exposing the Linux syscall ABI) with the 22.x line of the
 [WASIX LLVM fork](https://github.com/wasix-org/llvm-project). v1 stays the
 default and is unaffected.
 
-**v2 cannot be used outside the WASIX project yet**: neither toolchain release
-is published, and the libc2 repository is not public.
+**v2 cannot be used outside the WASIX project yet**: its LLVM and sysroot are
+not published.
 
 Select v2 with the `TARGET` setting, or by passing `--target=wasm32-wasixv2`
 to the compiler (other `--target` values are still ignored):
@@ -245,9 +245,8 @@ v2 downloads are pinned to the releases this version of `wasixcc` was tested
 with, rather than `latest`. Until those releases are published, point
 `wasixcc` at local builds with `-sLLVM_LOCATION=<llvm install dir>` and
 `-sSYSROOT_PREFIX=<dir>`, the directory that contains `sysroot-wasixv2` and the
-sysroots of the other configurations below (built with libc2's
-`wasixv2/build-sysroot.sh -o <dir>`). `SYSROOT` names one sysroot for all
-configurations instead.
+sysroots of the other configurations below. `SYSROOT` names one sysroot for
+all configurations instead.
 
 `wasixcc` refuses a sysroot of another ABI version or build configuration, going
 by the `import_module` and `config` in its `share/wasixv2/build-info.json`.
@@ -256,7 +255,7 @@ Programs would link with it, but not load or not work.
 `PURE=yes` turns `wasixcc`, `wasix++` and `wasixld` into plain
 `clang`, `clang++` and `wasm-ld` from the LLVM that `TARGET` and
 `LLVM_LOCATION` select: arguments pass through unchanged, with no
-sysroot, extra flags or wasm-opt. libc2 builds itself this way, as
+sysroot, extra flags or wasm-opt. The v2 sysroot is built this way, as
 `CC=wasixcc AR=wasixar RANLIB=wasixranlib` with
 `WASIXCC_TARGET=wasm32-wasixv2 WASIXCC_PURE=yes`, so that the libc and
 the programs built against it use the same toolchain.
@@ -268,8 +267,7 @@ are enabled by default, including with `-fno-exceptions`.
 `WASM_EXCEPTIONS=no` selects v2's asyncify configuration instead, which
 programs that call `fork` need: wasm exception handling is off
 (`-fno-exceptions -mno-exception-handling`), the sysroot is
-`<SYSROOT_PREFIX>/sysroot-wasixv2-asyncify` (libc2's
-`make wasixv2-sysroot-asyncify`), and `wasm-opt --asyncify` instruments the
+`<SYSROOT_PREFIX>/sysroot-wasixv2-asyncify`, and `wasm-opt --asyncify` instruments the
 code that can reach the imports that unwind the stack (`clone`, `clone3`,
 `stack_save`). `setjmp`/`longjmp` then go through asyncify as
 well. `download-sysroot` does not fetch that sysroot yet.
@@ -278,10 +276,9 @@ Programs get an 8 MiB stack, as with v1; override it with
 `-Wl,-z,stack-size=<bytes>`.
 
 C++ programs build with `wasix++`, which links libc++ and libc++abi from the
-sysroot (libc2 builds them into both sysroots; an older, C-only sysroot gives
-an error instead). In the default configuration C++ exceptions are wasm
-exceptions (exnref). The asyncify configuration has no C++ exceptions, as
-asyncify cannot instrument wasm exception handling: code is compiled with
+sysroot; without them there is an error. In the default configuration C++
+exceptions are wasm exceptions (exnref). The asyncify configuration has no C++
+exceptions, as asyncify cannot instrument wasm exception handling: code is compiled with
 `-fno-exceptions`, so `throw` and `try` do not compile, and where libc++ would
 throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
 
@@ -290,8 +287,7 @@ throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
 `-pie` builds a main program that can load side modules with `dlopen`, and
 `-shared` builds a side module. `MODULE_KIND=dynamic-main|shared-library` and
 `PIC=yes` do the same. Both use a third sysroot,
-`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch
-yet; build it with libc2's `wasixv2/build-sysroot.sh --config ehpic`.
+`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch yet.
 
 A process has one libc and one libc++, those of the main program. A dynamic main
 program contains the whole libc, and a side module never links the sysroot's libc or
@@ -304,13 +300,13 @@ A main program exports, for side modules to bind to by name:
 
 - libc's public symbols, and with `wasix++` those of libc++, libc++abi and libunwind;
 - the type information of its C++ classes;
-- what the side modules on its link command line need, also from archives. If that is hidden,
-  the program does not start and the message names the symbol;
+- what the side modules on its link command line use, also from archives, and also if they
+  define it themselves, so that they share C++ data with the program as described below. If
+  something that they need is hidden, the program does not start and the message names the symbol;
 - **with `-rdynamic`** (or `-Wl,--export-dynamic`), all of its symbols that have default
   visibility.
 
-`wasm-ld` cannot select these itself, so `wasixcc` links such a program twice, except with
-`-rdynamic`.
+`wasm-ld` cannot select these itself, so `wasixcc` links such a program twice.
 
 As on Linux, link a program with `-rdynamic` if the modules that it opens with
 `dlopen` use its own functions or variables. **Python is such a program: without
@@ -340,7 +336,10 @@ Differences from Linux:
   module defines itself, also not weak ones.
 - Two modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not share a C++ class
   that the main program lacks: an exception of it from the other module only reaches
-  `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name.
+  `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name. If both use
+  one library, the module loaded second does not share such classes with the library either,
+  unless only the library contains their type information, as for a class with a virtual function
+  that is defined in one of its source files.
 
 **A side module should not contain a copy of libc, or functions of it such as `malloc`.** It
 loads, but that is not supported: the module uses its own copy, with its own heap,

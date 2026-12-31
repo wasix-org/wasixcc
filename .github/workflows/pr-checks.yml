@@ -203,8 +203,8 @@ jobs:
           fi
           echo "Successfully compiled test_main.c to test_main.wasm"
 
-  # WASIX v2 needs the pinned wasix-org/llvm-project 22.x and libc2 releases,
-  # which are not published yet. Set the repository variable
+  # WASIX v2 needs the pinned wasix-org/llvm-project 22.x and v2 sysroot
+  # releases, which are not published yet. Set the repository variable
   # WASIXV2_TOOLCHAIN_PUBLISHED to 'true' once they are.
   toolchain-test-wasixv2:
     name: Toolchain Test (wasm32-wasixv2)

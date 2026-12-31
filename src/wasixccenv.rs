@@ -281,7 +281,7 @@ The following configuration options are available:
   TARGET=<TARGET>          The platform to build for:
                            * wasm32-wasi (default): WASIX v1, using the
                                  wasix-libc sysroots
-                           * wasm32-wasixv2: WASIX v2, using the libc2
+                           * wasm32-wasixv2: WASIX v2, using the v2
                                  sysroots and the 22.x LLVM fork. No legacy
                                  exceptions.
                                  WASM_EXCEPTIONS=no selects its asyncify

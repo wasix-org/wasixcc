@@ -20,9 +20,8 @@ const BINARYEN_REPO: &str = "WebAssembly/binaryen";
 // branch wasixv2-linux-macro): libc++ in the sysroot is built with it, and its
 // types have another layout without. Pin a later release if this one does not.
 const WASIXV2_LLVM_TAG: &str = "22.1.801";
-// The libc2 sysroot release. Placeholder for the first release, which is not
-// published yet; until then point -sSYSROOT_PREFIX at local
-// `wasixv2/build-sysroot.sh` builds.
+// The v2 sysroot release. Placeholder for the first release, which is not
+// published yet; until then point -sSYSROOT_PREFIX at local builds.
 const WASIXV2_SYSROOT_TAG: &str = "v2026-10-15.1";
 const WASIXV2_SYSROOT_REPO: &str = "wasix-org/libc2";
 const WASIXV2_SYSROOT_ASSET: &str = "sysroot-wasixv2.tar.gz";
@@ -256,8 +255,8 @@ fn download_sysroot_v2(tag_spec: TagSpec, user_settings: &UserSettings) -> anyho
     let release = fetch_release(&client, WASIXV2_SYSROOT_REPO, &tag_spec).with_context(|| {
         format!(
             "Could not find the wasm32-wasixv2 sysroot release '{tag_spec}'. If it is not \
-            published yet, build a sysroot with libc2's wasixv2/build-sysroot.sh and point \
-            -sSYSROOT_PREFIX at the directory that contains it."
+            published yet, point -sSYSROOT_PREFIX at the directory that contains a local \
+            build of the v2 sysroot."
         )
     })?;
 

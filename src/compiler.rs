@@ -599,7 +599,7 @@ fn build_compile_args_v2(state: &State, sysroot_path: &Path) -> Vec<OsString> {
     }
 
     // -fno-exceptions turns the driver's whole EH default off, wasm SjLj
-    // included. setjmp is lowered by the compiler on v2 (libc2 has no
+    // included. setjmp is lowered by the compiler on v2 (its libc has no
     // callable setjmp), so any object calling it would then fail to link.
     // Keep SjLj and exnref on while C++ exceptions stay off.
     if v2_needs_sjlj_workaround(&state.args.compiler_args) {
@@ -689,8 +689,7 @@ fn ensure_v2_llvm(user_settings: &UserSettings) -> Result<()> {
     Ok(())
 }
 
-// The first v2 sysroots are C only; libc2 builds the C++ runtimes into both
-// sysroots since. Fail up front rather than on a missing C++ header or
+// The first v2 sysroots are C only. Fail up front rather than on a missing C++ header or
 // library.
 fn ensure_v2_libcxx(sysroot_path: &Path) -> Result<()> {
     if !sysroot_path
@@ -700,8 +699,7 @@ fn ensure_v2_libcxx(sysroot_path: &Path) -> Result<()> {
     {
         bail!(
             "The wasm32-wasixv2 sysroot at {} has no libc++ ({V2_SYSROOT_LIB_DIR}/libc++.a), \
-            which C++ programs need: it predates libc2's C++ runtimes, or was built with \
-            --no-cxx. Rebuild it with libc2's `make wasixv2-sysroot`.",
+            which C++ programs need. Use a v2 sysroot that is built with the C++ runtimes.",
             sysroot_path.display()
         );
     }
@@ -801,23 +799,6 @@ fn check_v2_supported(user_settings: &UserSettings, build_settings: &BuildSettin
     Ok(())
 }
 
-// Where the libraries begin among the link tokens. wasm-ld leaves out an inline function or
-// another weak definition of an object if a shared library before it has one too. The module
-// would then depend on that library's copy.
-fn first_library(link_args: &[LinkToken]) -> usize {
-    link_args
-        .iter()
-        .position(|token| match token {
-            LinkToken::Flag(flag) => {
-                flag.starts_with("-l") || flag == "--library" || flag.starts_with("--library=")
-            }
-            LinkToken::Input(input) => input
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains(".so")),
-        })
-        .unwrap_or(link_args.len())
-}
-
 fn compile_inputs(state: &mut State) -> Result<()> {
     let compiler_path = state
         .user_settings
@@ -833,7 +814,7 @@ fn compile_inputs(state: &mut State) -> Result<()> {
 
         let mut filename_counter = HashMap::new();
 
-        for input in &state.args.compiler_inputs {
+        for (index, input) in state.args.compiler_inputs.iter().enumerate() {
             let mut command = Command::new(&compiler_path);
 
             command.args(&command_args);
@@ -851,10 +832,13 @@ fn compile_inputs(state: &mut State) -> Result<()> {
 
             command.arg("-o").arg(&output_path);
             // Compiled objects follow the user link tokens, matching the prior
-            // behaviour where they were appended after user inputs.
+            // behaviour where they were appended after user inputs. For v2 they
+            // precede all of them: wasm-ld leaves out an inline function or another
+            // weak definition of an object if a shared library before it has one too,
+            // and the module would then depend on that library's copy.
             let link_args = &mut state.args.link_args;
             let position = if state.user_settings.target.is_v2() {
-                first_library(link_args)
+                index
             } else {
                 link_args.len()
             };
@@ -940,32 +924,36 @@ struct MainExportArgs {
     _file: Option<tempfile::NamedTempFile>,
 }
 
+// What a first link of a main program finds out.
+struct ProbeLink {
+    // The symbols with default visibility.
+    exports: BTreeSet<String>,
+    // What the linked side modules import, also if they define it themselves.
+    imports: BTreeSet<String>,
+    // The imports that neither they nor the program define.
+    missing: BTreeSet<String>,
+}
+
 // The arguments that make a main program export what side modules use from it by name.
 // This is an ABI. As on Linux it is what the libraries that the program is linked against
-// need, or everything with default visibility for a -rdynamic. In addition, side modules
+// use, or everything with default visibility for a -rdynamic. In addition, side modules
 // get from it libc and the C++ runtime, and the type information that makes a C++ class one
 // type in the program and in side modules.
 //
 // wasm-ld takes only single names, and would export hidden symbols for them too. So a first
-// link finds out what there is with default visibility.
+// link finds out what there is with default visibility, and what linked side modules need from
+// archives, which wasm-ld does not search for them.
 fn main_export_args_v2(
     state: &State,
     sysroot_path: &Path,
     driver_path: &Path,
     linker_path: &Path,
 ) -> Result<MainExportArgs> {
-    if exports_everything(&state.args.link_args) {
-        return Ok(MainExportArgs {
-            args: vec!["-Xlinker".into(), "--export-dynamic".into()],
-            _file: None,
-        });
-    }
-
     let temp_dir = tempfile::TempDir::new().context("Failed to create temporary directory")?;
     let output = temp_dir.path().join("main.wasm");
     // Links with everything exported, and with `undefined` so that archives are searched for
-    // it. Returns the exports and what the linked side modules import.
-    let link_once = |undefined: &[String]| -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    // it.
+    let link_once = |undefined: &BTreeSet<String>| -> Result<ProbeLink> {
         let mut args: Vec<OsString> = Vec::new();
         for flag in [
             "--export-dynamic",
@@ -1013,34 +1001,48 @@ fn main_export_args_v2(
             .filter_map(|(_, input)| std::fs::read(input).ok())
             .filter(|input| is_side_module(input))
             .collect();
-        let mut needed = BTreeSet::new();
+        let mut imports = BTreeSet::new();
         let mut provided = BTreeSet::new();
         for module in &side_modules {
             let malformed = "A linked side module is malformed";
-            needed.extend(module_symbol_imports(module).context(malformed)?);
+            imports.extend(module_symbol_imports(module).context(malformed)?);
             provided.extend(module_exports(module).context(malformed)?);
         }
         let owned = |names: &BTreeSet<&str>| names.iter().map(|name| name.to_string()).collect();
-        Ok((owned(&exports), owned(&(&needed - &provided))))
+        Ok(ProbeLink {
+            exports: owned(&exports),
+            missing: owned(&(&(&imports - &provided) - &exports)),
+            imports: owned(&imports),
+        })
     };
 
-    let (mut exports, needed) = link_once(&[])?;
-    let missing: Vec<String> = needed.difference(&exports).cloned().collect();
+    let ProbeLink {
+        mut exports,
+        imports,
+        missing,
+    } = link_once(&BTreeSet::new())?;
     if !missing.is_empty() {
-        exports = link_once(&missing)?.0;
+        exports = link_once(&missing)?.exports;
     }
 
+    let everything = exports_everything(&state.args.link_args);
     let runtime = v2_runtime_symbols(sysroot_path)?;
     let mut file = tempfile::NamedTempFile::new().context("Failed to create temporary file")?;
     let mut list = String::new();
+    if everything {
+        list.push_str("--export-dynamic\n");
+    }
     for name in &exports {
         if missing.contains(name) {
             list.push_str(&format!("--undefined={name}\n"));
         }
-        if runtime.contains(name)
-            || needed.contains(name)
-            || name.starts_with("_ZTI")
-            || name.starts_with("_ZTS")
+        // Also what a side module defines itself: it can be C++ data that has to be one
+        // object, such as a `static` variable of an inline function. The host decides.
+        if !everything
+            && (runtime.contains(name)
+                || imports.contains(name)
+                || name.starts_with("_ZTI")
+                || name.starts_with("_ZTS"))
         {
             list.push_str(&format!("--export-if-defined={name}\n"));
         }
@@ -1068,7 +1070,10 @@ fn exports_everything(link_args: &[LinkToken]) -> bool {
 // Warn about a side module with an allocator of its own. It works as long as each piece of
 // memory stays with one allocator.
 fn warn_about_own_allocator_v2(output: &Path) {
-    // The output can be something else than a file, such as /dev/null.
+    // The output can be a pipe or a device, which cannot be read back.
+    if !output.is_file() {
+        return;
+    }
     let Ok(module) = std::fs::read(output) else {
         return;
     };
@@ -3345,20 +3350,6 @@ mod tests {
                 .eq(["address", "function", "variable"])
         );
         assert_eq!(module_symbol_imports(&module[..module.len() - 1]), None);
-    }
-
-    #[test]
-    fn test_first_library() {
-        for (args, position) in [
-            (&["a.o", "b.a"][..], 2),
-            (&["a.o", "-lfoo", "b.o"], 1),
-            (&["-Lx", "-l", "foo"], 1),
-            (&["-Wl,--library=foo"], 0),
-            (&["a.o", "x/libfoo.so.1"], 1),
-        ] {
-            let state = compiler_args_state_v2(&[&["-shared"], args].concat(), false);
-            assert_eq!(first_library(&state.args.link_args), position, "{args:?}");
-        }
     }
 
     #[test]
