@@ -330,8 +330,9 @@ program's, except where the compiler has inlined the module's own: with `-O2` wi
 file, and with `-flto` within the whole module. As on Linux with Clang, memory of one
 allocator then reaches the other, and the program crashes. `wasixcc` therefore refuses to
 link a side module that defines `malloc`, `free`, `calloc`, `realloc`, `aligned_alloc`,
-`memalign` or `posix_memalign`. Give the allocator other names. If no other module and no
-function of libc sees its memory, it can also be static or hidden.
+`memalign` or `posix_memalign`, and warns about `operator new` and `delete`. Give the
+allocator other names. If no other module and no function of libc sees its memory, it can
+also be static or hidden.
 
 Differences from Linux:
 

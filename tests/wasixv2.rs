@@ -614,16 +614,60 @@ fn refused_side_modules_for_wasixv2() {
             "{refused}"
         );
         assert!(!dir.join("malloc.so").exists());
+        // `visible.so` stays as it was, whatever it is.
+        std::fs::write(dir.join("visible.so"), "old").unwrap();
+        assert!(error(&format!("-shared {options} malloc.c -o visible.so")).is_some());
+        assert_eq!(std::fs::read(dir.join("visible.so")).unwrap(), b"old");
         for private in [
             "-DATTRIBUTE=static",
             "-DATTRIBUTE=__attribute__((visibility(\"hidden\")))",
         ] {
             let args = format!("-shared {options} {private} malloc.c -o malloc.so");
             assert_eq!(error(&args), None);
+            std::fs::remove_file(dir.join("malloc.so")).unwrap();
         }
     }
 
     assert_eq!(error("-shared private.c -o private.so"), None);
+
+    // The output path can be a device, as in tests of build systems, or a link. This
+    // one is a link to /dev/null: were it deleted, only the link would be gone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let null = dir.join("null");
+        symlink("/dev/null", &null).unwrap();
+        assert_eq!(error("-shared private.c -o null"), None);
+        assert!(error("-shared malloc.c -o null").is_some());
+        assert!(null.is_symlink());
+        assert!(null.metadata().unwrap().file_type().is_char_device());
+
+        let link = dir.join("link.so");
+        std::fs::write(dir.join("target"), "old").unwrap();
+        symlink("target", &link).unwrap();
+        assert!(error("-shared malloc.c -o link.so").is_some());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(dir.join("target")).unwrap(), b"old");
+        assert_eq!(error("-shared private.c -o link.so"), None);
+        assert_eq!(&std::fs::read(&link).unwrap()[..4], b"\0asm");
+    }
+
+    // An operator new of its own is only worth a warning.
+    std::fs::write(
+        dir.join("new.cc"),
+        "void *operator new(decltype(sizeof 0)) { static char heap[64]; return heap; }\n",
+    )
+    .unwrap();
+    for (source, warned) in [("new.cc", true), ("private.c", false)] {
+        let mut command = tool(dir, "wasixcc");
+        command.env("WASIXCC_SYSROOT", &sysroot);
+        command.args(["-sTARGET=wasm32-wasixv2", "-shared", source, "-o", "new.so"]);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("defines operator new"), warned, "{stderr}");
+    }
+
     let refused = error("-pie main.c private.so -o main.wasm").unwrap();
     assert!(
         refused.contains("non-exported symbol '__libc_malloc'"),

@@ -109,6 +109,9 @@ const V2_ALLOCATOR_SYMBOLS: &[&str] = &[
     "posix_memalign",
 ];
 
+// The mangled names of all forms of operator new, new[], delete and delete[].
+const V2_OPERATOR_NEW_PREFIXES: &[&str] = &["_Znw", "_Zna", "_Zdl", "_Zda"];
+
 // How the v2 linker generates code for LTO objects in the configurations with
 // exception handling. The driver passes these for a link, except for the
 // exception model, without which nothing is caught.
@@ -887,34 +890,63 @@ fn link_inputs_v2(state: &State) -> Result<()> {
     } else {
         None
     };
-    let args = build_link_args_v2(
-        state,
-        &sysroot_path,
-        &linker_path,
-        runtime_symbols.as_ref().map(|file| file.path()),
-    )?;
-
-    let mut command = Command::new(driver_path);
-    command.args(args);
-
-    run_command(command)?;
-
-    if matches!(state.user_settings.module_kind(), ModuleKind::SharedLibrary) {
-        let output = output_path(state)?;
-        check_allocator_v2(&output).inspect_err(|_| {
-            let _ = std::fs::remove_file(&output);
-        })?;
+    let output = output_path(state)?;
+    let link = |output: &Path| {
+        let mut command = Command::new(&driver_path);
+        command.args(build_link_args_v2(
+            state,
+            &sysroot_path,
+            &linker_path,
+            runtime_symbols.as_ref().map(|file| file.path()),
+            output,
+        )?);
+        run_command(command)
+    };
+    // `-` is the standard output.
+    if !matches!(state.user_settings.module_kind(), ModuleKind::SharedLibrary)
+        || output == Path::new("-")
+    {
+        return link(&output);
     }
+
+    // A side module is checked before anything touches the output path. The linker puts
+    // the file name into the module, so it stays the same.
+    let temp_dir = tempfile::TempDir::new().context("Failed to create temporary directory")?;
+    let file_name = output
+        .file_name()
+        .with_context(|| format!("{} is not a file name", output.display()))?;
+    let linked = temp_dir.path().join(file_name);
+    link(&linked)?;
+    check_allocator_v2(&linked, &output)?;
+    install_output(&linked, &output)
+        .with_context(|| format!("Could not write {}", output.display()))
+}
+
+// Put a finished file at an output path as the linker does: replace a regular file with
+// a new one, and write to anything else, such as /dev/null.
+fn install_output(file: &Path, output: &Path) -> Result<()> {
+    if std::fs::metadata(output).is_ok_and(|metadata| !metadata.is_file()) {
+        std::fs::write(output, std::fs::read(file)?)?;
+        return Ok(());
+    }
+    let dir = match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let new = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::copy(file, new.path())?;
+    new.persist(output)?;
     Ok(())
 }
 
-// Refuse a side module with an allocator of its own under libc's names. The names are
-// on the list of runtime symbols, so the linker exports them unless they are hidden.
-fn check_allocator_v2(path: &Path) -> Result<()> {
+// Refuse a side module with an allocator of its own under libc's names, and warn about
+// one under C++'s. The names are on the list of runtime symbols, so the linker exports
+// them unless they are hidden. `output` is the path to name in messages.
+fn check_allocator_v2(path: &Path, output: &Path) -> Result<()> {
     let module =
         std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
     let exports = module_exports(&module)
-        .with_context(|| format!("{} is not a WebAssembly module", path.display()))?;
+        .with_context(|| format!("{} is not a WebAssembly module", output.display()))?;
     let own: Vec<&str> = V2_ALLOCATOR_SYMBOLS
         .iter()
         .copied()
@@ -926,8 +958,20 @@ fn check_allocator_v2(path: &Path) -> Result<()> {
             that one of them allocates and the other frees crashes. Remove or rename the \
             module's own. If no other module or libc function ever sees its memory, it can \
             also be static or hidden",
-            path.display(),
+            output.display(),
             own.join(", ")
+        );
+    }
+    // Only a warning, as a module may contain a copy of libc++, which has them too.
+    if exports.iter().any(|name| {
+        V2_OPERATOR_NEW_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }) {
+        eprintln!(
+            "warning: the side module {} defines operator new or delete itself, but has to use \
+            the main program's. It can crash where the compiler has inlined its own",
+            output.display()
         );
     }
     Ok(())
@@ -1100,6 +1144,7 @@ fn build_link_args_v2(
     sysroot_path: &Path,
     linker_path: &Path,
     runtime_symbols: Option<&Path>,
+    output: &Path,
 ) -> Result<Vec<OsString>> {
     let link_args = &state.args.link_args;
     let no_default_libs = link_args
@@ -1335,7 +1380,7 @@ fn build_link_args_v2(
     }
 
     args.push(OsString::from("-o"));
-    args.push(output_path(state)?.into_os_string());
+    args.push(output.as_os_str().to_owned());
 
     Ok(args)
 }
@@ -2620,6 +2665,7 @@ mod tests {
                 .module_kind()
                 .requires_pic()
                 .then_some(Path::new("/libc.list")),
+            &output_path(state)?,
         )?
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -3088,10 +3134,35 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("side.so");
         fs::write(&path, module).unwrap();
-        let error = check_allocator_v2(&path).unwrap_err().to_string();
-        assert!(error.contains("side.so defines free itself"), "{error}");
+        let error = check_allocator_v2(&path, Path::new("out/side.so"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("out/side.so defines free itself"), "{error}");
         fs::write(&path, &module[..14]).unwrap();
-        check_allocator_v2(&path).unwrap();
+        check_allocator_v2(&path, &path).unwrap();
+    }
+
+    #[test]
+    fn test_install_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("linked"), "new").unwrap();
+
+        install_output(&path("linked"), &path("missing")).unwrap();
+        assert_eq!(fs::read(path("missing")).unwrap(), b"new");
+
+        // A regular file is replaced, not written to: a program may have it mapped.
+        fs::write(path("file"), "old").unwrap();
+        fs::hard_link(path("file"), path("other")).unwrap();
+        install_output(&path("linked"), &path("file")).unwrap();
+        assert_eq!(fs::read(path("file")).unwrap(), b"new");
+        assert_eq!(fs::read(path("other")).unwrap(), b"old");
+
+        assert!(install_output(&path("linked"), dir.path()).is_err());
+        assert!(install_output(&path("linked"), &path("no/dir")).is_err());
+        assert!(dir.path().is_dir());
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]
