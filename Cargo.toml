@@ -29,6 +29,7 @@ download = [
     "dep:flate2",
     "dep:fs_extra",
     "dep:reqwest",
+    "dep:ring",
     "dep:rustls",
     "dep:rustls-native-certs",
     "dep:serde",
@@ -39,6 +40,7 @@ download = [
 [dependencies]
 anyhow = "1.0.98"
 clap = { version = "4.5.50", features = ["derive", "wrap_help"] }
+serde_json = "1.0.151"
 shell-words = "1.1.1"
 tempfile = "3.20.0"
 tracing = "0.1.41"
@@ -61,6 +63,8 @@ reqwest = { version = "0.12.22", default-features = false, features = [
     "json",
     "rustls-tls-manual-roots-no-provider",
 ], optional = true }
+# Already in the tree through rustls; used directly to verify download checksums.
+ring = { version = "0.17.14", default-features = false, optional = true }
 rustls = { version = "0.23.35", default-features = false, features = [
     "logging",
     "ring",

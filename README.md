@@ -73,6 +73,10 @@ To use `wasixcc` in your GitHub Action use the following snippet
 
 This will setup wasixcc and all dependencies in less than 10 seconds.
 
+To set up [WASIX v2](#wasix-v2-preview) instead, pass `target: wasm32-wasixv2`.
+This installs the v2 LLVM and sysroot and sets `WASIXCC_TARGET=wasm32-wasixv2`
+for the following steps.
+
 ## Usage
 
 Environment management commands are available from the `wasixccenv` binary.
@@ -102,6 +106,7 @@ summary is provided here for reference:
 
 | Option                          | Description                                                                                    |
 | ------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `TARGET`                        | Platform to build for: `wasm32-wasi` (WASIX v1, default) or `wasm32-wasixv2` (see [WASIX v2](#wasix-v2-preview)) |
 | `SYSROOT`                       | Set the sysroot location - not recommended, use SYSROOT_PREFIX instead where possible          |
 | `SYSROOT_PREFIX`                | Set the sysroot prefix directory                                                               |
 | `LLVM_LOCATION`                 | Set location of LLVM binaries                                                                  |
@@ -121,11 +126,12 @@ summary is provided here for reference:
 | `MODULE_KIND`                   | Module type (static-main, dynamic-main, shared-library, object-file)                           |
 | `WASM_EXCEPTIONS`               | Enable WASM exception handling. (yes, no, legacy, exnref)                                              |
 | `PIC`                           | Enable position-independent code                                                               |
-| `LINK_SYMBOLIC`                 | Enable -Bsymbolic linking (enabled by default)                                                 |
+| `LINK_SYMBOLIC`                 | Link side modules with -Bsymbolic (default: yes for v1, no for v2)                               |
 | `GENERATE_SHELL_SCRIPT`         | Generate a shell script for running the resulting WASM binary as if it was a native executable |
 | `SHELL_SCRIPT_WASMER_ARGS`      | Specify wasmer args for running the WASM binary in the shell script                            |
 | `DISCARD_UNSUPPORTED_FLAGS`     | Some flags that you would use with native tools don't work when targeting WASIX. Discard them. |
 | `AUTOCONF_WORKAROUNDS`          | Attempt to detect autoconf tests and make them work as intended.                               |
+| `PURE`                          | Pass arguments through to clang/clang++/wasm-ld unchanged; only `TARGET` and `LLVM_LOCATION` apply |
 
 ### Environment Variables
 
@@ -211,6 +217,155 @@ to side modules.
 To enable this behavior in `wasixcc`, you may need to explicitly set the module
 kind to dynamic-main by passing `-sMODULE_KIND=dynamic-main`.
 
+## WASIX v2 (preview)
+
+`wasixcc` can also build for WASIX v2 (`wasm32-wasixv2`), which pairs the
+v2 sysroot (musl, exposing the Linux syscall ABI) with the 22.x line of the
+[WASIX LLVM fork](https://github.com/wasix-org/llvm-project). v1 stays the
+default and is unaffected.
+
+**v2 cannot be used outside the WASIX project yet**: its LLVM and sysroot are
+not published.
+
+Select v2 with the `TARGET` setting, or by passing `--target=wasm32-wasixv2`
+to the compiler (other `--target` values are still ignored):
+
+```sh
+# Download the v2 LLVM (to ~/.wasixcc/llvm-wasixv2) and sysroot
+# (to ~/.wasixcc/sysroot/sysroot-wasixv2). v1's LLVM is left alone.
+wasixccenv -sTARGET=wasm32-wasixv2 download-all
+
+wasixcc -sTARGET=wasm32-wasixv2 hello.c -o hello.wasm
+# or
+export WASIXCC_TARGET=wasm32-wasixv2
+wasixcc hello.c -o hello.wasm
+```
+
+v2 downloads are pinned to the releases this version of `wasixcc` was tested
+with, rather than `latest`. Until those releases are published, point
+`wasixcc` at local builds with `-sLLVM_LOCATION=<llvm install dir>` and
+`-sSYSROOT_PREFIX=<dir>`, the directory that contains `sysroot-wasixv2` and the
+sysroots of the other configurations below. `SYSROOT` names one sysroot for
+all configurations instead.
+
+`wasixcc` refuses a sysroot of another ABI version or build configuration, going
+by the `import_module` and `config` in its `share/wasixv2/build-info.json`.
+Programs would link with it, but not load or not work.
+
+`PURE=yes` turns `wasixcc`, `wasix++` and `wasixld` into plain
+`clang`, `clang++` and `wasm-ld` from the LLVM that `TARGET` and
+`LLVM_LOCATION` select: arguments pass through unchanged, with no
+sysroot, extra flags or wasm-opt. The v2 sysroot is built this way, as
+`CC=wasixcc AR=wasixar RANLIB=wasixranlib` with
+`WASIXCC_TARGET=wasm32-wasixv2 WASIXCC_PURE=yes`, so that the libc and
+the programs built against it use the same toolchain.
+
+The resulting module imports its memory as `env.memory` and everything else
+from the `wasix_v2` module. Exception handling (exnref) and `setjmp`/`longjmp`
+are enabled by default, including with `-fno-exceptions`.
+
+`WASM_EXCEPTIONS=no` selects v2's asyncify configuration instead, which
+programs that call `fork` need: wasm exception handling is off
+(`-fno-exceptions -mno-exception-handling`), the sysroot is
+`<SYSROOT_PREFIX>/sysroot-wasixv2-asyncify`, and `wasm-opt --asyncify` instruments the
+code that can reach the imports that unwind the stack (`clone`, `clone3`,
+`stack_save`). `setjmp`/`longjmp` then go through asyncify as
+well. `download-sysroot` does not fetch that sysroot yet.
+
+Programs get an 8 MiB stack, as with v1; override it with
+`-Wl,-z,stack-size=<bytes>`.
+
+C++ programs build with `wasix++`, which links libc++ and libc++abi from the
+sysroot; without them there is an error. In the default configuration C++
+exceptions are wasm exceptions (exnref). The asyncify configuration has no C++
+exceptions, as asyncify cannot instrument wasm exception handling: code is compiled with
+`-fno-exceptions`, so `throw` and `try` do not compile, and where libc++ would
+throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
+
+### Dynamic linking (v2)
+
+`-pie` builds a main program that can load side modules with `dlopen`, and
+`-shared` builds a side module. `MODULE_KIND=dynamic-main|shared-library` and
+`PIC=yes` do the same. Both use a third sysroot,
+`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch yet.
+
+A process has one libc and one libc++, those of the main program. A dynamic main
+program contains the whole libc, and a side module never links the sysroot's libc or
+C++ runtime, not even with `-lc` or `-lstdc++`, which some build systems add: a second
+libc has its own heap, streams and `errno`, which crashes. The compiler's helper
+functions, for `long double` or `__int128`, have no state, and each side module links
+those that it uses.
+
+A main program exports, for side modules to bind to by name:
+
+- libc's public symbols, and with `wasix++` those of libc++, libc++abi and libunwind;
+- the type information of its C++ classes;
+- what the side modules on its link command line use, also from archives, and also if they
+  define it themselves, so that they share C++ data with the program as described below. If
+  something that they need is hidden, the program does not start and the message names the symbol;
+- **with `-rdynamic`** (or `-Wl,--export-dynamic`), all of its symbols that have default
+  visibility.
+
+`wasm-ld` cannot select these itself, so `wasixcc` links such a program twice.
+
+As on Linux, link a program with `-rdynamic` if the modules that it opens with
+`dlopen` use its own functions or variables. **Python is such a program: without
+`-rdynamic` no extension module loads**, because they all use Python's C API. Its build
+does not pass the flag for unknown platforms (`LINKFORSHARED` is empty).
+
+If a side module and other modules define the same symbol, the side module uses its own
+one. So a plugin and the program, or two plugins, can contain different versions of one
+library, for example of OpenSSL. The host decides this when it loads the module; v1
+modules do it with `-Bsymbolic`. C++ data that has to be one object in the whole program is
+shared:
+
+- type information, so that a class is one type in all modules: exceptions of it are
+  caught by type, and `dynamic_cast` works;
+- `static` variables in inline functions;
+- inline variables and static members of templates that are initialised at run time.
+
+These come from the main program if it exports them, then from modules loaded with
+`RTLD_GLOBAL`, then from the module that is opened and its libraries.
+
+Differences from Linux:
+
+- Inline variables and static members of templates that are initialised at compile time,
+  such as `inline int count = 0;`, are not shared. Each module has its own. A `static`
+  variable in an inline function is shared.
+- A program linked with `-rdynamic` does not replace functions and variables that a side
+  module defines itself, also not weak ones.
+- Two modules loaded with `RTLD_LOCAL` (the default of `dlopen`) do not share a C++ class
+  that the main program lacks: an exception of it from the other module only reaches
+  `catch (...)`, and `dynamic_cast` fails. libstdc++ on Linux compares types by name. If both use
+  one library, the module loaded second does not share such classes with the library either,
+  unless only the library contains their type information, as for a class with a virtual function
+  that is defined in one of its source files.
+
+**A side module should not contain a copy of libc, or functions of it such as `malloc`.** It
+loads, but that is not supported: the module uses its own copy, with its own heap,
+streams, `errno` and threads. The program crashes if one allocator frees the other's memory, for
+example a string from `strdup`. `wasixcc` warns if a side module defines `malloc`,
+`free`, `calloc`, `realloc`, `aligned_alloc`, `memalign`, `posix_memalign`, or `operator new`
+or `delete`. An allocator that is static, hidden or has other names is fine if no other
+module and no function of libc frees its memory.
+
+`LINK_SYMBOLIC=yes` links a side module with `-Bsymbolic`. It then shares no C++ data,
+and exceptions between it and other modules are not caught by type.
+`-fvisibility=hidden` does the same for the symbols of the files compiled with it.
+
+A C++ main program (`wasix++`) also contains all of libc++ and libc++abi for its
+side modules. Build a C main program with `INCLUDE_CPP_SYMBOLS=yes` if it loads
+C++ side modules; Python needs it for extension modules written in C++, which
+otherwise fail to load with a missing symbol such as `_ZdlPvm`.
+
+The asyncify configuration has no dynamic linking.
+
+### Not supported (v2)
+
+These fail with an error instead of producing broken output: `PIC` together with
+`WASM_EXCEPTIONS=no`, `WASM_EXCEPTIONS=legacy`, `GENERATE_SHELL_SCRIPT` and
+`-fopenmp`.
+
 ## Integration with build systems
 
 `wasixcc` can be integrated into different build systems to adapt existing
@@ -265,6 +420,23 @@ WASIXCC_RUN_WASM_OPT=no \
 # ... but make sure to enable it again during the build
 cmake --build ...
 ```
+
+For WASIX v2, use [wasixv2-toolchain.cmake](./wasixv2-toolchain.cmake)
+instead. It selects v2 through `CMAKE_<LANG>_COMPILER_TARGET` and finds the v2
+sysroot itself (via `wasixccenv -sTARGET=wasm32-wasixv2 print-sysroot`, unless
+`WASIX_SYSROOT` is set). With Autotools, export `WASIXCC_TARGET=wasm32-wasixv2`.
+
+### Programs with plugins (v2)
+
+A v2 program that loads side modules needs `-pie` or `WASIXCC_PIC=yes`, and `-rdynamic`
+if they use its symbols (see [Dynamic linking (v2)](#dynamic-linking-v2)). Export
+`WASIXCC_PIC=yes` for the configuration and the build, and add `-rdynamic` like this:
+
+| Build system | How |
+| --- | --- |
+| CMake | `set_target_properties(<program> PROPERTIES ENABLE_EXPORTS ON)`, with the v2 toolchain file. Build the plugins with `add_library(<plugin> MODULE ...)` |
+| Meson | `executable(..., export_dynamic: true)`, and `shared_module()` for the plugins |
+| Autotools, make | Add `-rdynamic` to `LDFLAGS`; it has no effect on side modules and static programs. For CPython, set `LINKFORSHARED=-rdynamic` when running `make` |
 
 ## Contributing
 
