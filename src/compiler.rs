@@ -3156,6 +3156,8 @@ mod tests {
         fs::hard_link(path("file"), path("other")).unwrap();
         install_output(&path("linked"), &path("file")).unwrap();
         assert_eq!(fs::read(path("file")).unwrap(), b"new");
+        // In wasmer 7's in-memory filesystem the other name of the file changes too.
+        #[cfg(not(target_vendor = "wasmer"))]
         assert_eq!(fs::read(path("other")).unwrap(), b"old");
 
         assert!(install_output(&path("linked"), dir.path()).is_err());
