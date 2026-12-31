@@ -24,11 +24,14 @@ const WASIXV2_LLVM_TAG: &str = "22.1.801";
 // published yet; until then point -sSYSROOT_PREFIX at local builds.
 const WASIXV2_SYSROOT_TAG: &str = "v2026-10-15.1";
 const WASIXV2_SYSROOT_REPO: &str = "wasix-org/libc2";
-const WASIXV2_SYSROOT_ASSET: &str = "sysroot-wasixv2.tar.gz";
-// The top-level directory of WASIXV2_SYSROOT_ASSET, which is also the name it
-// gets under SYSROOT_PREFIX.
-const WASIXV2_SYSROOT_DIR: &str = "sysroot-wasixv2";
-const WASIXV2_SYSROOT_CHECKSUMS: &str = "sha256sums.txt";
+// The sysroot of each build configuration, and the file with its checksum. The
+// asset is `<name>.tar.gz`; `<name>` is its top-level directory, which is also
+// the name it gets under SYSROOT_PREFIX.
+const WASIXV2_SYSROOTS: [(&str, &str); 3] = [
+    ("sysroot-wasixv2", "sha256sums.txt"),
+    ("sysroot-wasixv2-ehpic", "sha256sums-ehpic.txt"),
+    ("sysroot-wasixv2-asyncify", "sha256sums-asyncify.txt"),
+];
 
 /// Creates a TLS configuration using system certificates with fallback to bundled certs.
 static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
@@ -260,18 +263,27 @@ fn download_sysroot_v2(tag_spec: TagSpec, user_settings: &UserSettings) -> anyho
         )
     })?;
 
-    let (asset, checksums) = sysroot_assets_v2(&release)?;
-    let checksums = String::from_utf8(download_bytes(checksums, &client)?)
-        .context("Checksum file is not valid UTF-8")?;
-    let archive = download_bytes(asset, &client)?;
-    verify_sha256(&archive, &asset.name, &checksums)?;
-
-    unpack_sysroot_v2(&archive, &user_settings.sysroot_prefix)
-        .with_context(|| format!("Failed to unpack sysroot asset '{}'", asset.name))
+    // All of them belong to one release, so replace none if one is missing or damaged.
+    let mut archives = Vec::new();
+    for (name, asset, checksums) in sysroot_assets_v2(&release)? {
+        let checksums = String::from_utf8(download_bytes(checksums, &client)?)
+            .context("Checksum file is not valid UTF-8")?;
+        let archive = download_bytes(asset, &client)?;
+        verify_sha256(&archive, &asset.name, &checksums)?;
+        archives.push((name, archive));
+    }
+    for (name, archive) in archives {
+        unpack_sysroot_v2(name, &archive, &user_settings.sysroot_prefix)
+            .with_context(|| format!("Failed to unpack sysroot asset '{name}.tar.gz'"))?;
+    }
+    Ok(())
 }
 
-// The v2 sysroot and its checksums. A release without either is incomplete.
-fn sysroot_assets_v2(release: &GithubReleaseData) -> anyhow::Result<(&GithubAsset, &GithubAsset)> {
+// The names of the v2 sysroots, with their archives and checksums. A release without one of
+// them is incomplete.
+fn sysroot_assets_v2(
+    release: &GithubReleaseData,
+) -> anyhow::Result<Vec<(&'static str, &GithubAsset, &GithubAsset)>> {
     let find = |name: &str| {
         release
             .assets
@@ -279,10 +291,10 @@ fn sysroot_assets_v2(release: &GithubReleaseData) -> anyhow::Result<(&GithubAsse
             .find(|asset| asset.name == name)
             .with_context(|| format!("Could not find asset '{name}' in release"))
     };
-    Ok((
-        find(WASIXV2_SYSROOT_ASSET)?,
-        find(WASIXV2_SYSROOT_CHECKSUMS)?,
-    ))
+    WASIXV2_SYSROOTS
+        .into_iter()
+        .map(|(name, checksums)| Ok((name, find(&format!("{name}.tar.gz"))?, find(checksums)?)))
+        .collect()
 }
 
 // Check `data` against the entry for `file_name` in a `sha256sum` output.
@@ -311,23 +323,22 @@ fn verify_sha256(data: &[u8], file_name: &str, checksums: &str) -> anyhow::Resul
     Ok(())
 }
 
-// The v2 tarball holds one directory, `sysroot-wasixv2`, which becomes
-// `$SYSROOT_PREFIX/sysroot-wasixv2`.
-fn unpack_sysroot_v2(archive: &[u8], sysroot_prefix: &Path) -> anyhow::Result<()> {
+// A v2 tarball holds one directory, `<name>`, which becomes `$SYSROOT_PREFIX/<name>`.
+fn unpack_sysroot_v2(name: &str, archive: &[u8], sysroot_prefix: &Path) -> anyhow::Result<()> {
     let temp_dir = tempfile::TempDir::new().context("Failed to create temporary directory")?;
 
     tar::Archive::new(flate2::read::GzDecoder::new(archive))
         .unpack(temp_dir.path())
         .context("Failed to unpack asset")?;
 
-    let unpacked = temp_dir.path().join(WASIXV2_SYSROOT_DIR);
+    let unpacked = temp_dir.path().join(name);
     if !unpacked.join("lib").is_dir() {
-        bail!("Expected the asset to contain a '{WASIXV2_SYSROOT_DIR}' sysroot directory");
+        bail!("Expected the asset to contain a '{name}' sysroot directory");
     }
 
     std::fs::create_dir_all(sysroot_prefix).context("Failed to create target directory")?;
 
-    let final_dir = sysroot_prefix.join(WASIXV2_SYSROOT_DIR);
+    let final_dir = sysroot_prefix.join(name);
     if final_dir.exists() {
         std::fs::remove_dir_all(&final_dir).with_context(|| {
             format!(
@@ -673,14 +684,38 @@ mod tests {
                 })
                 .collect(),
         };
-        let complete = release(&[WASIXV2_SYSROOT_CHECKSUMS, WASIXV2_SYSROOT_ASSET]);
-        let (sysroot, checksums) = sysroot_assets_v2(&complete).unwrap();
-        assert_eq!(sysroot.name, WASIXV2_SYSROOT_ASSET);
-        assert_eq!(checksums.name, WASIXV2_SYSROOT_CHECKSUMS);
+        let names = [
+            "sha256sums.txt",
+            "sha256sums-asyncify.txt",
+            "sha256sums-ehpic.txt",
+            "sysroot-wasixv2.tar.gz",
+            "sysroot-wasixv2-asyncify.tar.gz",
+            "sysroot-wasixv2-ehpic.tar.gz",
+        ];
+        let complete = release(&names);
+        let assets: Vec<_> = sysroot_assets_v2(&complete)
+            .unwrap()
+            .into_iter()
+            .map(|(name, asset, checksums)| (name, asset.name.as_str(), checksums.name.as_str()))
+            .collect();
+        assert_eq!(
+            assets,
+            [
+                ("sysroot-wasixv2", names[3], names[0]),
+                ("sysroot-wasixv2-ehpic", names[5], names[2]),
+                ("sysroot-wasixv2-asyncify", names[4], names[1]),
+            ]
+        );
 
-        let unchecked = release(&[WASIXV2_SYSROOT_ASSET]);
-        let error = sysroot_assets_v2(&unchecked).err().unwrap();
-        assert!(error.to_string().contains("sha256sums.txt"), "{error}");
+        for missing in names {
+            let rest: Vec<_> = names.into_iter().filter(|name| *name != missing).collect();
+            let incomplete = release(&rest);
+            let error = sysroot_assets_v2(&incomplete).err().unwrap();
+            assert!(
+                error.to_string().contains(&format!("'{missing}'")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -719,7 +754,8 @@ mod tests {
         let prefix = tempfile::TempDir::new().unwrap();
         // A stale install is replaced.
         fs::create_dir_all(prefix.path().join("sysroot-wasixv2/stale")).unwrap();
-        unpack_sysroot_v2(&archive, prefix.path()).unwrap();
+        unpack_sysroot_v2("sysroot-wasixv2", &archive, prefix.path()).unwrap();
+        assert!(unpack_sysroot_v2("sysroot-wasixv2-ehpic", &archive, prefix.path()).is_err());
         assert!(
             prefix
                 .path()

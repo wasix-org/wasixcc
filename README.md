@@ -231,8 +231,8 @@ Select v2 with the `TARGET` setting, or by passing `--target=wasm32-wasixv2`
 to the compiler (other `--target` values are still ignored):
 
 ```sh
-# Download the v2 LLVM (to ~/.wasixcc/llvm-wasixv2) and sysroot
-# (to ~/.wasixcc/sysroot/sysroot-wasixv2). v1's LLVM is left alone.
+# Download the v2 LLVM (to ~/.wasixcc/llvm-wasixv2) and sysroots
+# (to ~/.wasixcc/sysroot/sysroot-wasixv2*). v1's LLVM is left alone.
 wasixccenv -sTARGET=wasm32-wasixv2 download-all
 
 wasixcc -sTARGET=wasm32-wasixv2 hello.c -o hello.wasm
@@ -269,8 +269,7 @@ programs that call `fork` need: wasm exception handling is off
 (`-fno-exceptions -mno-exception-handling`), the sysroot is
 `<SYSROOT_PREFIX>/sysroot-wasixv2-asyncify`, and `wasm-opt --asyncify` instruments the
 code that can reach the imports that unwind the stack (`clone`, `clone3`,
-`stack_save`). `setjmp`/`longjmp` then go through asyncify as
-well. `download-sysroot` does not fetch that sysroot yet.
+`stack_save`). `setjmp`/`longjmp` then go through asyncify as well.
 
 Programs get an 8 MiB stack, as with v1; override it with
 `-Wl,-z,stack-size=<bytes>`.
@@ -287,7 +286,7 @@ throw (`std::bad_alloc`, `std::vector::at`, ...) the program aborts.
 `-pie` builds a main program that can load side modules with `dlopen`, and
 `-shared` builds a side module. `MODULE_KIND=dynamic-main|shared-library` and
 `PIC=yes` do the same. Both use a third sysroot,
-`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`, which `download-sysroot` does not fetch yet.
+`<SYSROOT_PREFIX>/sysroot-wasixv2-ehpic`.
 
 A process has one libc and one libc++, those of the main program. A dynamic main
 program contains the whole libc, and a side module never links the sysroot's libc or

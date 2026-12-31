@@ -3,10 +3,10 @@
 //!
 //! It needs the v2 LLVM fork and the v2 sysroot, found the same way wasixcc
 //! finds them (`WASIXCC_LLVM_LOCATION` or `~/.wasixcc/llvm-wasixv2`,
-//! `WASIXCC_SYSROOT` or `~/.wasixcc/sysroot/sysroot-wasixv2`). Without them the
-//! test is skipped, unless `WASIXCC_TEST_WASIXV2_REQUIRED=1`. The side module and
-//! asyncify tests also need `sysroot-wasixv2-ehpic` and `sysroot-wasixv2-asyncify`
-//! next to that sysroot, and are always skipped without: no release has them yet.
+//! `WASIXCC_SYSROOT` or `~/.wasixcc/sysroot/sysroot-wasixv2`). The side module
+//! and asyncify tests also need `sysroot-wasixv2-ehpic` and
+//! `sysroot-wasixv2-asyncify` next to that sysroot. A test without what it needs is
+//! skipped, unless `WASIXCC_TEST_WASIXV2_REQUIRED=1`.
 
 // Spawns host processes, which a WASIX test module can't do.
 #![cfg(all(unix, not(target_family = "wasm")))]
@@ -61,6 +61,11 @@ fn required() -> bool {
     env::var("WASIXCC_TEST_WASIXV2_REQUIRED").is_ok_and(|v| v == "1")
 }
 
+fn skip(reason: &str) {
+    assert!(!required(), "{reason}");
+    eprintln!("skipping: {reason}");
+}
+
 fn toolchain_available() -> bool {
     let missing: Vec<PathBuf> = [
         llvm_location().join("bin/clang"),
@@ -73,10 +78,7 @@ fn toolchain_available() -> bool {
     if missing.is_empty() {
         return true;
     }
-    if required() {
-        panic!("wasm32-wasixv2 toolchain not found: {missing:?}");
-    }
-    eprintln!("skipping: wasm32-wasixv2 toolchain not found: {missing:?}");
+    skip(&format!("wasm32-wasixv2 toolchain not found: {missing:?}"));
     false
 }
 
@@ -181,7 +183,7 @@ fn compile_and_link_cxx_for_wasixv2() {
         return;
     }
     if !has_libcxx() {
-        eprintln!("skipping: the sysroot has no libc++");
+        skip("the sysroot has no libc++");
         return;
     }
 
@@ -329,7 +331,7 @@ fn link_plugin(compiler: &str, library: &str) -> Option<(Vec<String>, Vec<String
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     let library = sysroot.join("lib/wasm32-wasixv2").join(library);
     if !library.exists() {
-        eprintln!("skipping: {} does not exist", library.display());
+        skip(&format!("{} does not exist", library.display()));
         return None;
     }
 
@@ -484,7 +486,7 @@ fn side_module_symbols_for_wasixv2() {
     }
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     if !sysroot.join("lib/wasm32-wasixv2/libc++.a").exists() {
-        eprintln!("skipping: no libc++ in {}", sysroot.display());
+        skip(&format!("no libc++ in {}", sysroot.display()));
         return;
     }
 
@@ -569,7 +571,7 @@ fn own_allocators_in_side_modules_for_wasixv2() {
     }
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     if !sysroot.exists() {
-        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        skip(&format!("no sysroot at {}", sysroot.display()));
         return;
     }
     let dir = tempfile::TempDir::new().unwrap();
@@ -626,7 +628,7 @@ fn exports_for_linked_side_modules_for_wasixv2() {
     }
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     if !sysroot.exists() {
-        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        skip(&format!("no sysroot at {}", sysroot.display()));
         return;
     }
     let dir = tempfile::TempDir::new().unwrap();
@@ -698,7 +700,7 @@ fn shared_data_with_linked_side_modules_for_wasixv2() {
     }
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     if !sysroot.join("lib/wasm32-wasixv2/libc++.a").exists() {
-        eprintln!("skipping: no libc++ in {}", sysroot.display());
+        skip(&format!("no libc++ in {}", sysroot.display()));
         return;
     }
     let dir = tempfile::TempDir::new().unwrap();
@@ -773,7 +775,7 @@ fn library_name_as_option_value_for_wasixv2() {
     }
     let sysroot = sysroot_location().with_file_name("sysroot-wasixv2-ehpic");
     if !sysroot.exists() {
-        eprintln!("skipping: no sysroot at {}", sysroot.display());
+        skip(&format!("no sysroot at {}", sysroot.display()));
         return;
     }
     let dir = tempfile::TempDir::new().unwrap();
@@ -827,7 +829,7 @@ fn lto_and_relocatable_links_for_wasixv2() {
     if asyncify.exists() {
         configurations.push((asyncify, "WASM_EXCEPTIONS=no"));
     } else {
-        eprintln!("skipping asyncify: {} does not exist", asyncify.display());
+        skip(&format!("{} does not exist", asyncify.display()));
     }
 
     for (sysroot, exceptions) in configurations {
