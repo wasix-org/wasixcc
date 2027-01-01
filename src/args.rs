@@ -55,17 +55,16 @@ impl Target {
     }
 
     /// The target that a `--target`/`-target` value given to the compiler names: v2 for the
-    /// v2 triples, v1 for the WASI triples that v1 build systems pass, such as `wasm32-wasi`,
-    /// `wasm32-wasmer-wasi` and `wasm32-wasip1`. Any other value is ignored.
+    /// v2 triples with any vendor, v1 for the WASI triples that v1 build systems pass, such as
+    /// `wasm32-wasi`, `wasm32-wasmer-wasi` and `wasm32-wasip1`. Any other value is ignored.
     fn from_target_arg(value: &str) -> Option<Self> {
-        match value {
-            "wasm32-wasixv2" | "wasm32-unknown-wasixv2" => Some(Target::WasixV2),
-            _ => value
-                .strip_prefix("wasm32-")?
-                .split('-')
-                .any(|part| part.starts_with("wasi"))
-                .then_some(Target::Wasix),
+        let mut parts = value.strip_prefix("wasm32-")?.split('-');
+        if parts.clone().any(|part| part == "wasixv2") {
+            return Some(Target::WasixV2);
         }
+        parts
+            .any(|part| part.starts_with("wasi"))
+            .then_some(Target::Wasix)
     }
 
     /// What to do if the toolchain of this target is missing.
@@ -811,6 +810,15 @@ mod tests {
             assert_eq!(settings.target, Target::Wasix, "{args:?}");
             settings.apply_target_arg(&["--target=wasm32-wasixv2".to_string()]);
             assert_eq!(settings.target, Target::WasixV2);
+        }
+        for triple in [
+            "wasm32-wasixv2",
+            "wasm32-unknown-wasixv2",
+            "wasm32-wasmer-wasixv2",
+        ] {
+            let mut settings = gather_user_settings(&["TARGET=v1".to_string()], &envs).unwrap();
+            settings.apply_target_arg(&[format!("--target={triple}")]);
+            assert_eq!(settings.target, Target::WasixV2, "{triple}");
         }
     }
 

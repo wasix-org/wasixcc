@@ -218,3 +218,20 @@ jobs:
           EOF2
           wasixcc hello.c -o hello.wasm
           ls -lh hello.wasm
+
+      # From here on like a job that sets WASIXCC_TARGET itself to stay on WASIX v1.
+      - name: Set WASIXCC_TARGET
+        run: echo "WASIXCC_TARGET=wasm32-wasi" >> "$GITHUB_ENV"
+
+      - name: Setup wasixcc for WASIXCC_TARGET
+        uses: ./
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          release-base-url: ${{ steps.download-bundle.outputs.release_base_url }}
+          version: ${{ steps.download-bundle.outputs.version }}
+
+      - name: Compile the C program for WASIX v1
+        run: |
+          test -x "$HOME/.wasixcc/llvm/bin/clang"
+          wasixcc hello.c -o hello_v1.wasm
+          grep -q wasi_snapshot_preview1 hello_v1.wasm

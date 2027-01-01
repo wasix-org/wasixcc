@@ -78,7 +78,8 @@ To use `wasixcc` in your GitHub Action use the following snippet
 This will setup wasixcc and all dependencies in less than 10 seconds.
 
 It installs the toolchain for [WASIX v2](#wasix-v2-and-v1), or for v1 if `version` is before
-v0.5.0 or if `sysroot-tag` or `llvm-tag` is set, which are for v1. To build for WASIX v1, pass `target: wasm32-wasi`:
+v0.5.0 or if `sysroot-tag` or `llvm-tag` is set, which are for v1. To build for WASIX v1, pass
+`target: wasm32-wasi`, or set `WASIXCC_TARGET=wasm32-wasi` in the job's `env`:
 
 ```yaml
 - name: Install wasixcc
@@ -195,7 +196,8 @@ v2 sysroot (musl, exposing the Linux syscall ABI) and the 22.x line of the
 - **Programs for v2 need a version of Wasmer that supports WASIX v2.** Wasmer 7.6 and earlier
   cannot run them.
 - **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
-  switch, in a clean build directory. The linker does not detect a mix.
+  switch, in a clean build directory. The linker does not detect a mix. Its most common sign
+  is `undefined symbol: errno`: an object or library is for v1.
 - To keep building for v1, set `TARGET`: `WASIXCC_TARGET=wasm32-wasi` in the environment, or
   `-sTARGET=wasm32-wasi`. See [WASIX v1](#wasix-v1).
 

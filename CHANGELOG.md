@@ -17,7 +17,10 @@ built for WASIX v1 (`wasm32-wasi`).
   as in 0.4.7.
 - **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
   switch, in a clean build directory. The linker does not detect a mix, so there may be no
-  error until the program misbehaves.
+  error until the program misbehaves. The most common sign is `undefined symbol: errno`: an
+  object or library is for v1.
+- **Rust: `cargo-wasix` users need a version later than 0.1.34.** <!-- TODO before the release: name the version, once it is released. --> Rust programs are
+  still for v1, and earlier versions can link C code for v2 into them without an error.
 - **v2 has its own LLVM and sysroots.** The installer installs them next to those for v1. If you
   update in another way, run `wasixccenv download-all`.
 - **Programs that call `fork` need `WASM_EXCEPTIONS=no`**, which has no C++ exceptions and no
@@ -27,8 +30,8 @@ built for WASIX v1 (`wasm32-wasi`).
 Also changed by the new default:
 
 - **GitHub action:** `wasix-org/wasixcc@main` with the version `latest`, which is the default,
-  sets up v2. With a `version` before v0.5.0, or if `sysroot-tag` or `llvm-tag` is set, it still
-  sets up v1.
+  sets up v2. With a `version` before v0.5.0, with `WASIXCC_TARGET=wasm32-wasi` in
+  the environment, or if `sysroot-tag` or `llvm-tag` is set, it still sets up v1.
   Older versions of the action, such as `wasixcc@v0.4.7`, also install the latest `wasixcc`
   unless `version` is set.
 - **CMake:** use `wasixv2-toolchain.cmake`. `wasix-toolchain.cmake` is for v1, and needs
