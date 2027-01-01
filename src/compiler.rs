@@ -3814,5 +3814,19 @@ mod tests {
                 "{error}"
             );
         }
+
+        // Says why it is v1, if that was not asked for with TARGET.
+        for (settings, chosen_by_arg) in [(vec![], true), (vec!["TARGET=v1".to_string()], false)] {
+            let mut us = crate::args::gather_user_settings(&settings, &Default::default()).unwrap();
+            us.sysroot_prefix = PathBuf::from("/nonexistent");
+            us.select_target("wasm32-wasmer-wasi");
+            let error = us.ensure_sysroot_location().unwrap_err().to_string();
+            assert!(error.contains("No sysroot for wasm32-wasi "), "{error}");
+            assert_eq!(
+                error.contains("(selected by --target)"),
+                chosen_by_arg,
+                "{error}"
+            );
+        }
     }
 }

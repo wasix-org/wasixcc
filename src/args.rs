@@ -320,8 +320,13 @@ impl UserSettings {
             if self.sysroot_location.is_some() {
                 bail!("sysroot does not exist: {}", sysroot.display());
             }
+            // v1 is not the default, so without the setting a `--target` chose it.
+            let chosen_by = match self.target {
+                Target::Wasix if !self.target_is_set => " (selected by --target)",
+                _ => "",
+            };
             bail!(
-                "No sysroot for {} found at {}. {}",
+                "No sysroot for {}{chosen_by} found at {}. {}",
                 self.target.triple(),
                 sysroot.display(),
                 self.target.install_hint()
