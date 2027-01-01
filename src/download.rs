@@ -20,8 +20,7 @@ const BINARYEN_REPO: &str = "WebAssembly/binaryen";
 const WASIXV2_LLVM_TAG: &str = "22.1.801";
 // The v2 sysroots are releases of this repository. Their tags do not start with `v`, as
 // those are releases of wasixcc itself.
-// FIXME: placeholder date, set it to the published release.
-const WASIXV2_SYSROOT_TAG: &str = "sysroot-wasixv2-2026-12-31.1";
+const WASIXV2_SYSROOT_TAG: &str = "sysroot-wasixv2-2027-01-01.1";
 const WASIXV2_SYSROOT_REPO: &str = "wasix-org/wasixcc";
 // The sysroot of each build configuration, and the file with its checksum. The
 // asset is `<name>.tar.gz`; `<name>` is its top-level directory, which is also
