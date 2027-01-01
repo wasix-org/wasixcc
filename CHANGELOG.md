@@ -19,8 +19,8 @@ built for WASIX v1 (`wasm32-wasi`).
   switch, in a clean build directory. The linker does not detect a mix, so there may be no
   error until the program misbehaves. The most common sign is `undefined symbol: errno`: an
   object or library is for v1.
-- **Rust: `cargo-wasix` users need a version later than 0.1.34.** <!-- TODO before the release: name the version, once it is released. --> Rust programs are
-  still for v1, and earlier versions can link C code for v2 into them without an error.
+- **Rust: `cargo-wasix` users need version 0.1.35 or later.** Rust programs are still for v1,
+  and earlier versions can link C code for v2 into them without an error.
 - **v2 has its own LLVM and sysroots.** The installer installs them next to those for v1. If you
   update in another way, run `wasixccenv download-all`.
 - **Programs that call `fork` need `WASM_EXCEPTIONS=no`**, which has no C++ exceptions and no
