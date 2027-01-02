@@ -23,6 +23,17 @@ curl -fsSL https://wasix.cc | sh
 
 The installer will install wasixcc and its dependencies to `~/.wasixcc`
 
+**Since version 0.5.0, `wasixcc` builds for WASIX v2 by default.** Such programs need Wasmer
+8.0.0-alpha.2 or later. This is a pre-release for Linux and macOS (Apple silicon), without a
+Windows build. Install it by version:
+
+```sh
+curl https://get.wasmer.io -sSfL | sh -s v8.0.0-alpha.2
+```
+
+See [WASIX v2 and v1](#wasix-v2-and-v1) for how to build for WASIX v1, which stable versions of
+Wasmer run, and the [changelog](./CHANGELOG.md).
+
 <details>
   <summary>Other installation options</summary>
   
@@ -73,9 +84,19 @@ To use `wasixcc` in your GitHub Action use the following snippet
 
 This will setup wasixcc and all dependencies in less than 10 seconds.
 
-To set up [WASIX v2](#wasix-v2-preview) instead, pass `target: wasm32-wasixv2`.
-This installs the v2 LLVM and sysroot and sets `WASIXCC_TARGET=wasm32-wasixv2`
-for the following steps.
+It installs the toolchain for [WASIX v2](#wasix-v2-and-v1), or for v1 if `version` is before
+v0.5.0 or if `sysroot-tag` or `llvm-tag` is set, which are for v1. To build for WASIX v1, pass
+`target: wasm32-wasi`, or set `WASIXCC_TARGET=wasm32-wasi` in the job's `env`:
+
+```yaml
+- name: Install wasixcc
+  uses: wasix-org/wasixcc@main
+  with:
+    target: wasm32-wasi
+```
+
+`target` also sets `WASIXCC_TARGET` for the following steps. The tags for v2 are
+`wasixv2-sysroot-tag` and `wasixv2-llvm-tag`.
 
 ## Usage
 
@@ -106,7 +127,7 @@ summary is provided here for reference:
 
 | Option                          | Description                                                                                    |
 | ------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `TARGET`                        | Platform to build for: `wasm32-wasi` (WASIX v1, default) or `wasm32-wasixv2` (see [WASIX v2](#wasix-v2-preview)) |
+| `TARGET`                        | Platform to build for: `wasm32-wasixv2` (WASIX v2, default) or `wasm32-wasi` (WASIX v1), see [WASIX v2 and v1](#wasix-v2-and-v1) |
 | `SYSROOT`                       | Set the sysroot location - not recommended, use SYSROOT_PREFIX instead where possible          |
 | `SYSROOT_PREFIX`                | Set the sysroot prefix directory                                                               |
 | `LLVM_LOCATION`                 | Set location of LLVM binaries                                                                  |
@@ -173,77 +194,38 @@ directly, such as when running through CMake.
    wasixcc app.c -o app.wasm
    ```
 
-## Build configurations
+## WASIX v2 and v1
 
-`wasixcc` supports 3 primary build configurations. The configurations are mainly
-differentiated based on where they can run and what language features they support,
-and how `setjmp`/`longjmp` is handled.
+`wasixcc` builds for WASIX v2 (`wasm32-wasixv2`) by default since version 0.5.0. It uses the
+v2 sysroot (musl, exposing the Linux syscall ABI) and the 22.x line of the
+[WASIX LLVM fork](https://github.com/wasix-org/llvm-project).
 
-- The default configuration; this configuration can run anywhere, but [relies on
-  `asyncify`](https://github.com/WebAssembly/binaryen/blob/main/src/passes/Asyncify.cpp)
-  for `setjmp`/`longjmp` support. `asyncify` has considerable performance
-  implications, and should be avoided where possible.
-  Support for C++ exceptions in this configuration has not been tested, and
-  it is likely to be broken.
+- **Programs for v2 need Wasmer 8.0.0-alpha.2 or later**, a [pre-release](#installation). Wasmer
+  7.6 and earlier cannot run them.
+- **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
+  switch, in a clean build directory. The linker does not detect a mix. The most common sign
+  of one is `undefined symbol: errno`: an object or library is for v1.
+- To keep building for v1, set `TARGET`: `WASIXCC_TARGET=wasm32-wasi` in the environment, or
+  `-sTARGET=wasm32-wasi`. See [WASIX v1](#wasix-v1).
 
-- The EH configuration uses the [WASM Exception Handling Proposal](https://github.com/WebAssembly/exception-handling/blob/main/proposals/exception-handling/Exceptions.md)
-  to support `setjmp`/`longjmp`. This configuration can only run on EH-enabled
-  WASM runtimes, including Wasmer's LLVM backend and browsers. However, it is
-  considerably faster than the default configuration due to avoiding `asyncify`.
-  C++ exceptions are also fully supported in this mode.
-
-  To enable this mode, run `wasixcc` with `-sWASM_EXCEPTIIONS=yes`.
-
-- The EH+PIC configuration uses the EH proposal similarly to the EH configuration,
-  but also enables [Position-Independent Code](https://en.wikipedia.org/wiki/Position-independent_code).
-  In the WASM world, PIC is only useful for dynamic linking scenarios, so you should
-  avoid this configuration unless you require support for `dlopen`/`dlsym`.
-
-  To enable this mode, run `wasixcc` with `-sWASM_EXCEPTIONS=yes -sPIC=yes`.
-
-### Dynamic linking
-
-If you need support for dynamic linking, you need to use the EH+PIC configuration
-for the main module and all side modules. The usual clang flags work here; just
-passing `-shared` will give you a DL side module, a.k.a. a
-dynamically-linked library.
-
-However, there is one caveat: native binaries generally link against libc
-dynamically at runtime, with libc being provided by the OS. Since there is
-no concept of an OS in wasm, the approach is slightly different; the main
-module is expected to embed _all_ `libc`/`libc++` symbols and make them available
-to side modules.
-
-To enable this behavior in `wasixcc`, you may need to explicitly set the module
-kind to dynamic-main by passing `-sMODULE_KIND=dynamic-main`.
-
-## WASIX v2 (preview)
-
-`wasixcc` can also build for WASIX v2 (`wasm32-wasixv2`), which pairs the
-v2 sysroot (musl, exposing the Linux syscall ABI) with the 22.x line of the
-[WASIX LLVM fork](https://github.com/wasix-org/llvm-project). v1 stays the
-default and is unaffected.
-
-**v2 cannot be used outside the WASIX project yet**: its LLVM and sysroot are
-not published.
-
-Select v2 with the `TARGET` setting, or by passing `--target=wasm32-wasixv2`
-to the compiler (other `--target` values are still ignored):
+`TARGET` also decides what `wasixccenv` downloads. Each target has its own LLVM and sysroots,
+so both can be installed:
 
 ```sh
-# Download the v2 LLVM (to ~/.wasixcc/llvm-wasixv2) and sysroots
-# (to ~/.wasixcc/sysroot/sysroot-wasixv2*). v1's LLVM is left alone.
-wasixccenv -sTARGET=wasm32-wasixv2 download-all
-
-wasixcc -sTARGET=wasm32-wasixv2 hello.c -o hello.wasm
-# or
-export WASIXCC_TARGET=wasm32-wasixv2
+# LLVM in ~/.wasixcc/llvm-wasixv2, sysroots in ~/.wasixcc/sysroot/sysroot-wasixv2*
+wasixccenv download-all
 wasixcc hello.c -o hello.wasm
 ```
 
-v2 downloads are pinned to the releases this version of `wasixcc` was tested
-with, rather than `latest`. Until those releases are published, point
-`wasixcc` at local builds with `-sLLVM_LOCATION=<llvm install dir>` and
+The compiler also takes the target from a `--target` argument, which CMake and Rust's `cc`
+crate pass. `--target=wasm32-wasixv2` selects v2. If `TARGET` is not set, a WASI triple such as
+`--target=wasm32-wasi` or `--target=wasm32-wasmer-wasi` selects v1. Other values are ignored.
+Set `TARGET` for a build for v1 even so: `wasixld` and `wasixccenv` do not see that argument.
+
+## WASIX v2
+
+For v2, `latest` downloads the releases that this version of `wasixcc` is made for. To use
+your own builds, set `-sLLVM_LOCATION=<llvm install dir>` and
 `-sSYSROOT_PREFIX=<dir>`, the directory that contains `sysroot-wasixv2` and the
 sysroots of the other configurations below. `SYSROOT` names one sysroot for
 all configurations instead.
@@ -257,7 +239,7 @@ Programs would link with it, but not load or not work.
 `LLVM_LOCATION` select: arguments pass through unchanged, with no
 sysroot, extra flags or wasm-opt. The v2 sysroot is built this way, as
 `CC=wasixcc AR=wasixar RANLIB=wasixranlib` with
-`WASIXCC_TARGET=wasm32-wasixv2 WASIXCC_PURE=yes`, so that the libc and
+`WASIXCC_PURE=yes`, so that the libc and
 the programs built against it use the same toolchain.
 
 The resulting module imports its memory as `env.memory` and everything else
@@ -359,11 +341,71 @@ otherwise fail to load with a missing symbol such as `_ZdlPvm`.
 
 The asyncify configuration has no dynamic linking.
 
-### Not supported (v2)
+### Limits (v2)
 
-These fail with an error instead of producing broken output: `PIC` together with
-`WASM_EXCEPTIONS=no`, `WASM_EXCEPTIONS=legacy`, `GENERATE_SHELL_SCRIPT` and
-`-fopenmp`.
+- With `WASM_EXCEPTIONS=no`, linking a shared library is an error, and so is a program with
+  `PIC=yes` or `MODULE_KIND=dynamic-main`. `-fPIC` has no effect. `-pie` makes a static program,
+  with a warning.
+- `WASM_EXCEPTIONS=legacy` is the same as `yes`.
+- As for v1, `-fopenmp` needs a libomp that you build yourself: pass its directory with `-L`.
+
+On Windows and for the `wasmer/wasixcc` package, which gets its clang and sysroot from
+`wasmer/clang`, there is no toolchain for v2 to download. The package builds for v1.
+
+## WASIX v1
+
+Set `TARGET=wasm32-wasi` to build for WASIX v1, which stable versions of Wasmer run.
+Its LLVM is in `~/.wasixcc/llvm`, and its sysroots are next to those of v2.
+
+```sh
+export WASIXCC_TARGET=wasm32-wasi
+wasixccenv download-all
+wasixcc hello.c -o hello.wasm
+```
+
+For v1, `wasixcc` supports 3 primary build configurations. The configurations are mainly
+differentiated based on where they can run and what language features they support,
+and how `setjmp`/`longjmp` is handled.
+
+- The asyncify configuration; this configuration can run anywhere, but [relies on
+  `asyncify`](https://github.com/WebAssembly/binaryen/blob/main/src/passes/Asyncify.cpp)
+  for `setjmp`/`longjmp` support. `asyncify` has considerable performance
+  implications, and should be avoided where possible.
+  Support for C++ exceptions in this configuration has not been tested, and
+  it is likely to be broken.
+
+  To enable this mode, run `wasixcc` with `-sWASM_EXCEPTIONS=no`.
+
+- The EH configuration uses the [WASM Exception Handling Proposal](https://github.com/WebAssembly/exception-handling/blob/main/proposals/exception-handling/Exceptions.md)
+  to support `setjmp`/`longjmp`. This configuration can only run on EH-enabled
+  WASM runtimes, including Wasmer's LLVM backend and browsers. However, it is
+  considerably faster than the asyncify configuration due to avoiding `asyncify`.
+  C++ exceptions are also fully supported in this mode.
+
+  This is the default.
+
+- The EH+PIC configuration uses the EH proposal similarly to the EH configuration,
+  but also enables [Position-Independent Code](https://en.wikipedia.org/wiki/Position-independent_code).
+  In the WASM world, PIC is only useful for dynamic linking scenarios, so you should
+  avoid this configuration unless you require support for `dlopen`/`dlsym`.
+
+  To enable this mode, run `wasixcc` with `-sPIC=yes`.
+
+### Dynamic linking (v1)
+
+If you need support for dynamic linking, you need to use the EH+PIC configuration
+for the main module and all side modules. The usual clang flags work here; just
+passing `-shared` will give you a DL side module, a.k.a. a
+dynamically-linked library.
+
+However, there is one caveat: native binaries generally link against libc
+dynamically at runtime, with libc being provided by the OS. Since there is
+no concept of an OS in wasm, the approach is slightly different; the main
+module is expected to embed _all_ `libc`/`libc++` symbols and make them available
+to side modules.
+
+To enable this behavior in `wasixcc`, you may need to explicitly set the module
+kind to dynamic-main by passing `-sMODULE_KIND=dynamic-main`.
 
 ## Integration with build systems
 
@@ -401,29 +443,30 @@ make ...
 
 ### CMake
 
-To use `wasixcc` with CMake, you can use the
-[toolchain file in this repository](./wasix-toolchain.cmake):
+To use `wasixcc` with CMake, use the toolchain file
+[wasixv2-toolchain.cmake](./wasixv2-toolchain.cmake). It finds the v2 sysroot itself (via
+`wasixccenv print-sysroot`), unless `WASIX_SYSROOT` is set:
 
 ```bash
 # First, set up wasixcc settings for the build. This is important
 # because the build settings influence the sysroot location.
 export WASIXCC_XXX=YYY
 
-# wasix-toolchain.cmake references this variable
-export WASIX_SYSROOT=$(wasixccenv print-sysroot)
-
 # Disable wasm-opt during configuration...
 WASIXCC_RUN_WASM_OPT=no \
-  cmake ... -DCMAKE_TOOLCHAIN_FILE=wasix-toolchain.cmake
+  cmake ... -DCMAKE_TOOLCHAIN_FILE=wasixv2-toolchain.cmake
 
 # ... but make sure to enable it again during the build
 cmake --build ...
 ```
 
-For WASIX v2, use [wasixv2-toolchain.cmake](./wasixv2-toolchain.cmake)
-instead. It selects v2 through `CMAKE_<LANG>_COMPILER_TARGET` and finds the v2
-sysroot itself (via `wasixccenv -sTARGET=wasm32-wasixv2 print-sysroot`, unless
-`WASIX_SYSROOT` is set). With Autotools, export `WASIXCC_TARGET=wasm32-wasixv2`.
+For WASIX v1, use [wasix-toolchain.cmake](./wasix-toolchain.cmake) instead, for the
+configuration and the build with:
+
+```bash
+export WASIXCC_TARGET=wasm32-wasi
+export WASIX_SYSROOT=$(wasixccenv print-sysroot)
+```
 
 ### Programs with plugins (v2)
 

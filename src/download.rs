@@ -5,6 +5,7 @@ use fs_extra::dir::CopyOptions;
 use reqwest::{StatusCode, header::HeaderMap};
 
 use crate::args::{BinaryenLocation, LlvmLocation, Target, UserSettings};
+use crate::compiler::V2_MIN_LLVM_VERSION;
 
 const LLVM_REPO: &str = "wasix-org/llvm-project";
 const SYSROOT_REPO: &str = "wasix-org/wasix-libc";
@@ -14,16 +15,13 @@ const BINARYEN_REPO: &str = "WebAssembly/binaryen";
 // `latest`: the v2 ABI is not stable yet, and the LLVM fork's `latest` release
 // is the 21.x line that v1 uses.
 //
-// The LLVM fork's first 22.x release (22.1.801, tag `22.1.801`). Not published
-// yet; until it is, point -sLLVM_LOCATION at a local build of
-// wasix-org/llvm-project. It has to define `__linux__` (3dfdb050966c, on the
-// branch wasixv2-linux-macro): libc++ in the sysroot is built with it, and its
-// types have another layout without. Pin a later release if this one does not.
+// The LLVM has to be the one that the sysroot is built with, or a later one with the same
+// ABI: libc++ depends on the macros it defines.
 const WASIXV2_LLVM_TAG: &str = "22.1.801";
-// The v2 sysroot release. Placeholder for the first release, which is not
-// published yet; until then point -sSYSROOT_PREFIX at local builds.
-const WASIXV2_SYSROOT_TAG: &str = "v2026-10-15.1";
-const WASIXV2_SYSROOT_REPO: &str = "wasix-org/libc2";
+// The v2 sysroots are releases of this repository. Their tags do not start with `v`, as
+// those are releases of wasixcc itself.
+const WASIXV2_SYSROOT_TAG: &str = "sysroot-wasixv2-2027-01-01.1";
+const WASIXV2_SYSROOT_REPO: &str = "wasix-org/wasixcc";
 // The sysroot of each build configuration, and the file with its checksum. The
 // asset is `<name>.tar.gz`; `<name>` is its top-level directory, which is also
 // the name it gets under SYSROOT_PREFIX.
@@ -32,6 +30,8 @@ const WASIXV2_SYSROOTS: [(&str, &str); 3] = [
     ("sysroot-wasixv2-ehpic", "sha256sums-ehpic.txt"),
     ("sysroot-wasixv2-asyncify", "sha256sums-asyncify.txt"),
 ];
+
+const V1_TAG_HINT: &str = "To download a release for WASIX v1, set WASIXCC_TARGET=wasm32-wasi.";
 
 /// Creates a TLS configuration using system certificates with fallback to bundled certs.
 static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
@@ -91,19 +91,31 @@ pub enum TagSpec {
 }
 
 impl TagSpec {
-    /// The LLVM release to download when no tag is given.
-    pub fn default_llvm(target: Target) -> Self {
-        match target {
-            Target::Wasix => TagSpec::Latest,
-            Target::WasixV2 => TagSpec::Tag(WASIXV2_LLVM_TAG.to_owned()),
+    /// The LLVM release to download. For v2, `latest` is the pinned release.
+    fn llvm(self, target: Target) -> anyhow::Result<Self> {
+        match (target, self) {
+            (Target::WasixV2, TagSpec::Latest) => Ok(TagSpec::Tag(WASIXV2_LLVM_TAG.to_owned())),
+            (Target::WasixV2, TagSpec::Tag(tag))
+                if tag
+                    .split('.')
+                    .next()
+                    .and_then(|major| major.parse().ok())
+                    .is_some_and(|major: u32| major < V2_MIN_LLVM_VERSION) =>
+            {
+                bail!(
+                    "LLVM {tag} is for WASIX v1; wasm32-wasixv2 needs version \
+                    {V2_MIN_LLVM_VERSION} or later. {V1_TAG_HINT}"
+                )
+            }
+            (_, tag) => Ok(tag),
         }
     }
 
-    /// The sysroot release to download when no tag is given.
-    pub fn default_sysroot(target: Target) -> Self {
-        match target {
-            Target::Wasix => TagSpec::Latest,
-            Target::WasixV2 => TagSpec::Tag(WASIXV2_SYSROOT_TAG.to_owned()),
+    /// The sysroot release to download. For v2, `latest` is the pinned release.
+    fn sysroot(self, target: Target) -> Self {
+        match (target, self) {
+            (Target::WasixV2, TagSpec::Latest) => TagSpec::Tag(WASIXV2_SYSROOT_TAG.to_owned()),
+            (_, tag) => tag,
         }
     }
 }
@@ -174,12 +186,13 @@ impl FromStr for TagSpec {
             Ok(TagSpec::Latest)
         } else if s.starts_with('v')
             || s.starts_with("version_")
+            || s.starts_with("sysroot-")
             || s.starts_with(|c: char| c.is_ascii_digit())
         {
             Ok(TagSpec::Tag(s.to_string()))
         } else {
             bail!(
-                "Invalid tag specification: `{s}`. Use 'latest', a tag starting with 'v', 'version_XXX', or a numeric version."
+                "Invalid tag specification: `{s}`. Use 'latest', a tag starting with 'v', 'version_XXX', 'sysroot-XXX', or a numeric version."
             );
         }
     }
@@ -212,6 +225,7 @@ pub(crate) fn download_sysroot(
         tracing::warn!("SYSROOT_LOCATION is ignored when downloading sysroot");
     }
 
+    let tag_spec = tag_spec.sysroot(user_settings.target);
     if user_settings.target.is_v2() {
         return download_sysroot_v2(tag_spec, user_settings);
     }
@@ -256,11 +270,7 @@ pub(crate) fn download_sysroot(
 fn download_sysroot_v2(tag_spec: TagSpec, user_settings: &UserSettings) -> anyhow::Result<()> {
     let client = create_github_client()?;
     let release = fetch_release(&client, WASIXV2_SYSROOT_REPO, &tag_spec).with_context(|| {
-        format!(
-            "Could not find the wasm32-wasixv2 sysroot release '{tag_spec}'. If it is not \
-            published yet, point -sSYSROOT_PREFIX at the directory that contains a local \
-            build of the v2 sysroot."
-        )
+        format!("Could not find the wasm32-wasixv2 sysroot release '{tag_spec}'. {V1_TAG_HINT}")
     })?;
 
     // All of them belong to one release, so replace none if one is missing or damaged.
@@ -359,6 +369,8 @@ fn unpack_sysroot_v2(name: &str, archive: &[u8], sysroot_prefix: &Path) -> anyho
 }
 
 pub(crate) fn download_llvm(tag_spec: TagSpec, user_settings: &UserSettings) -> anyhow::Result<()> {
+    let tag_spec = tag_spec.llvm(user_settings.target)?;
+
     // Determine the asset name based on OS and architecture
     let asset_name = get_llvm_asset_name()?;
 
@@ -379,11 +391,7 @@ pub(crate) fn download_llvm(tag_spec: TagSpec, user_settings: &UserSettings) -> 
     let client = create_github_client()?;
     let release = fetch_release(&client, LLVM_REPO, &tag_spec).with_context(|| {
         if user_settings.target.is_v2() {
-            format!(
-                "Could not find the wasm32-wasixv2 LLVM release '{tag_spec}'. If it is not \
-                published yet, build wasix-org/llvm-project (22.x) and point \
-                -sLLVM_LOCATION at the installation."
-            )
+            format!("Could not find the wasm32-wasixv2 LLVM release '{tag_spec}'. {V1_TAG_HINT}")
         } else {
             format!("Could not find LLVM release '{tag_spec}'")
         }
@@ -654,14 +662,15 @@ mod tests {
 
     #[test]
     fn test_default_tags() {
-        assert_eq!(TagSpec::default_llvm(Target::Wasix), TagSpec::Latest);
-        assert_eq!(TagSpec::default_sysroot(Target::Wasix), TagSpec::Latest);
+        let latest = || TagSpec::Latest;
+        assert_eq!(latest().llvm(Target::Wasix).unwrap(), latest());
+        assert_eq!(latest().sysroot(Target::Wasix), latest());
         assert_eq!(
-            TagSpec::default_llvm(Target::WasixV2),
+            latest().llvm(Target::WasixV2).unwrap(),
             TagSpec::Tag(WASIXV2_LLVM_TAG.to_owned())
         );
         assert_eq!(
-            TagSpec::default_sysroot(Target::WasixV2),
+            latest().sysroot(Target::WasixV2),
             TagSpec::Tag(WASIXV2_SYSROOT_TAG.to_owned())
         );
         // The pins must stay valid tag specs.
@@ -671,6 +680,21 @@ mod tests {
                 TagSpec::Tag(tag.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn test_explicit_llvm_tags() {
+        let tag = |tag: &str| tag.parse::<TagSpec>().unwrap();
+        for v2 in ["22.1.801", "23.1.0"] {
+            assert_eq!(tag(v2).llvm(Target::WasixV2).unwrap(), tag(v2));
+        }
+        // Would be installed as the LLVM for v2, and then compile for neither v1 nor v2.
+        let error = tag("21.1.206").llvm(Target::WasixV2).unwrap_err();
+        assert!(error.to_string().contains("WASIXCC_TARGET=wasm32-wasi"));
+        assert_eq!(
+            tag("21.1.206").llvm(Target::Wasix).unwrap(),
+            tag("21.1.206")
+        );
     }
 
     #[test]

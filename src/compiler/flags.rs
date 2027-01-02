@@ -195,6 +195,8 @@ fn update_build_settings_from_compiler_flag(
         // driver's OpenMP runtime request and translate it in build_link_args.
         Flag::Simple("-fopenmp" | "-fopenmp=libomp") => build_settings.openmp = true,
         Flag::Simple("-fno-openmp") => build_settings.openmp = false,
+        // Build systems pass it for static libraries too, where it is not needed.
+        Flag::Simple("-fPIC") if user_settings.is_v2_asyncify() => {}
         Flag::Simple("-fPIC") => user_settings.pic = true,
         Flag::Simple("-fno-PIC") => user_settings.pic = false,
         Flag::Simple("--wasm-opt") => build_settings.use_wasm_opt = true,
@@ -205,10 +207,24 @@ fn update_build_settings_from_compiler_flag(
         Flag::Simple("-shared") if user_settings.module_kind.is_none() => {
             user_settings.module_kind = Some(ModuleKind::SharedLibrary);
         }
-        Flag::Simple("-pie") if user_settings.module_kind.is_none() => {
-            user_settings.module_kind = Some(ModuleKind::DynamicMain);
-        }
+        Flag::Simple("-pie") => select_dynamic_main(user_settings),
         _ => {}
+    }
+}
+
+// `-pie` is also a common hardening flag. The asyncify configuration of v2 has no dynamic
+// programs, but a static one does the same unless it calls dlopen.
+fn select_dynamic_main(user_settings: &mut UserSettings) {
+    if user_settings.module_kind.is_some() {
+        return;
+    }
+    if user_settings.is_v2_asyncify() {
+        eprintln!(
+            "warning: -pie has no effect with WASM_EXCEPTIONS=no: the program is static and \
+            cannot load side modules with dlopen"
+        );
+    } else {
+        user_settings.module_kind = Some(ModuleKind::DynamicMain);
     }
 }
 
@@ -218,22 +234,17 @@ fn update_build_settings_from_linker_flag(linker_flag: &Flag, user_settings: &mu
         Flag::Simple("-shared") if user_settings.module_kind.is_none() => {
             user_settings.module_kind = Some(ModuleKind::SharedLibrary);
         }
-        Flag::Simple("-pie") if user_settings.module_kind.is_none() => {
-            user_settings.module_kind = Some(ModuleKind::DynamicMain);
-        }
+        Flag::Simple("-pie") => select_dynamic_main(user_settings),
         _ => {}
     }
 }
 
-// A `--target`/`-target` naming wasm32-wasixv2 selects v2 for this
-// invocation, taking precedence over the TARGET setting. Other values are
-// discarded later on, as before, and leave the configured target alone.
+// A `--target`/`-target` can select the target of this invocation, see
+// UserSettings::select_target. The flag itself is discarded later on.
 fn select_target_from_flags(flags: &[Flag], user_settings: &mut UserSettings) {
     for flag in flags {
-        if let Flag::WithValue("--target" | "-target", value, _) = flag
-            && let Some(target) = Target::from_target_arg(value)
-        {
-            user_settings.set_target(target);
+        if let Flag::WithValue("--target" | "-target", value, _) = flag {
+            user_settings.select_target(value);
         }
     }
 }
@@ -583,6 +594,7 @@ pub(super) fn prepare_linker_args(
 mod tests {
     use super::*;
     use crate::UserSettings;
+    use crate::args::gather_user_settings;
     use std::path::PathBuf;
 
     #[test]
@@ -1170,22 +1182,27 @@ mod tests {
     }
 
     #[test]
-    fn test_other_target_args_keep_configured_target() {
-        // v1 build systems (e.g. wasix-toolchain.cmake) pass a wasi triple;
-        // that keeps v1 by default...
-        for target in ["wasm32-wasi", "wasm32-wasmer-wasi", "wasm32-wasip1"] {
-            let mut us = UserSettings::default();
+    fn test_wasi_target_args_select_v1() {
+        let target_with = |settings: &[&str], target: &str| {
+            let settings: Vec<String> = settings.iter().map(|s| s.to_string()).collect();
+            let mut us = gather_user_settings(&settings, &Default::default()).unwrap();
             let args = vec![format!("--target={target}"), "in.c".to_string()];
             prepare_compiler_args(args, &mut us, false).unwrap();
-            assert_eq!(us.target, Target::Wasix, "{target}");
+            us.target
+        };
+
+        // v1 build systems (e.g. wasix-toolchain.cmake) pass a wasi triple...
+        for target in ["wasm32-wasi", "wasm32-wasmer-wasi", "wasm32-wasip1"] {
+            assert_eq!(target_with(&[], target), Target::Wasix, "{target}");
+            // ... which does not override an explicit TARGET=wasm32-wasixv2.
+            assert_eq!(target_with(&["TARGET=v2"], target), Target::WasixV2);
         }
 
-        // ... and does not override an explicit TARGET=wasm32-wasixv2.
-        let mut us = UserSettings::default();
-        us.set_target(Target::WasixV2);
-        let args = vec!["--target=wasm32-wasi".to_string(), "in.c".to_string()];
-        prepare_compiler_args(args, &mut us, false).unwrap();
-        assert_eq!(us.target, Target::WasixV2);
+        // Others are ignored.
+        for target in ["wasm32-unknown-unknown", "wasm32", "x86_64-linux-gnu"] {
+            assert_eq!(target_with(&[], target), Target::WasixV2, "{target}");
+            assert_eq!(target_with(&["TARGET=v1"], target), Target::Wasix);
+        }
     }
 
     #[test]
