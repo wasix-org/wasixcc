@@ -10,8 +10,11 @@ Releases before 0.5.0 are described on the
 `wasixcc` now builds for WASIX v2 (`wasm32-wasixv2`) if you do not say otherwise. Before, it
 built for WASIX v1 (`wasm32-wasi`).
 
-- **Programs for WASIX v2 need a version of Wasmer that supports it.** Wasmer 7.6 and earlier
-  cannot run them, and fail with `Error while importing "env"."memory": unknown import`. <!-- TODO before the release: name the first version that can. -->
+- **Programs for WASIX v2 need Wasmer 8.0.0-alpha.2 or later.** It is a pre-release for Linux and
+  macOS (Apple silicon), so install it by version:
+  `curl https://get.wasmer.io -sSfL | sh -s v8.0.0-alpha.2`. There is no Windows build of it.
+  Wasmer 7.6 and earlier cannot run these programs, and fail with
+  `Error while importing "env"."memory": unknown import`.
 - **To keep building for WASIX v1**, set `WASIXCC_TARGET=wasm32-wasi` in the environment, pass
   `-sTARGET=wasm32-wasi`, or use `target: wasm32-wasi` with the GitHub action. Builds for v1 work
   as in 0.4.7.

@@ -23,9 +23,16 @@ curl -fsSL https://wasix.cc | sh
 
 The installer will install wasixcc and its dependencies to `~/.wasixcc`
 
-**Since version 0.5.0, `wasixcc` builds for WASIX v2 by default.** Released versions of Wasmer
-cannot run such programs yet. See [WASIX v2 and v1](#wasix-v2-and-v1) for how to build for
-WASIX v1, and the [changelog](./CHANGELOG.md).
+**Since version 0.5.0, `wasixcc` builds for WASIX v2 by default.** Such programs need Wasmer
+8.0.0-alpha.2 or later. This is a pre-release for Linux and macOS (Apple silicon), without a
+Windows build. Install it by version:
+
+```sh
+curl https://get.wasmer.io -sSfL | sh -s v8.0.0-alpha.2
+```
+
+See [WASIX v2 and v1](#wasix-v2-and-v1) for how to build for WASIX v1, which stable versions of
+Wasmer run, and the [changelog](./CHANGELOG.md).
 
 <details>
   <summary>Other installation options</summary>
@@ -193,8 +200,8 @@ directly, such as when running through CMake.
 v2 sysroot (musl, exposing the Linux syscall ABI) and the 22.x line of the
 [WASIX LLVM fork](https://github.com/wasix-org/llvm-project).
 
-- **Programs for v2 need a version of Wasmer that supports WASIX v2.** Wasmer 7.6 and earlier
-  cannot run them.
+- **Programs for v2 need Wasmer 8.0.0-alpha.2 or later**, a [pre-release](#installation). Wasmer
+  7.6 and earlier cannot run them.
 - **Objects and libraries for v1 and v2 cannot be mixed.** Rebuild all dependencies when you
   switch, in a clean build directory. The linker does not detect a mix. The most common sign
   of one is `undefined symbol: errno`: an object or library is for v1.
@@ -347,7 +354,7 @@ On Windows and for the `wasmer/wasixcc` package, which gets its clang and sysroo
 
 ## WASIX v1
 
-Set `TARGET=wasm32-wasi` to build for WASIX v1, which released versions of Wasmer run.
+Set `TARGET=wasm32-wasi` to build for WASIX v1, which stable versions of Wasmer run.
 Its LLVM is in `~/.wasixcc/llvm`, and its sysroots are next to those of v2.
 
 ```sh
